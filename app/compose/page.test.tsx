@@ -806,6 +806,219 @@ describe("ComposePage mute audio", () => {
     );
   });
 
+  it("restores a generated draft after refresh", async () => {
+    let generated = false;
+    const generatedText = "Generated script that must survive refresh.";
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/items") {
+        return jsonResponse({
+          rows: [
+            {
+              id: 1,
+              title: "Test story",
+              summary: "A story for voice-over tests",
+              link: "https://example.com/story",
+              status: generated ? "drafted" : "pending",
+              draft_id: generated ? 501 : null,
+            },
+          ],
+        });
+      }
+      if (url === "/api/draft" && init?.method === "POST") {
+        generated = true;
+        return jsonResponse({
+          text: generatedText,
+          inputTokens: 10,
+          outputTokens: 20,
+          estimatedCost: 0,
+        });
+      }
+      if (url === "/api/drafts/501") {
+        return jsonResponse({
+          text: generatedText,
+          created_at: new Date(Date.now() - 60_000).toISOString(),
+          input_tokens: 10,
+          output_tokens: 20,
+          estimated_cost: 0,
+        });
+      }
+      if (url === "/api/workspace") return jsonResponse(workspace);
+      if (url === "/api/avatar/syntheses") return jsonResponse(synthesesList);
+      throw new Error(`Unexpected request: ${url} ${init?.method ?? "GET"}`);
+    });
+
+    await openComposer();
+    fireEvent.click(screen.getByRole("button", { name: "Draft post" }));
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("textbox", { name: "Draft" }) as HTMLTextAreaElement).value,
+      ).toBe(generatedText),
+    );
+
+    cleanup();
+    await openComposer();
+
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("textbox", { name: "Draft" }) as HTMLTextAreaElement).value,
+      ).toBe(generatedText),
+    );
+  });
+
+  it("restores an edited script over the server draft after refresh", async () => {
+    const serverText = "Server generated script.";
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/items") {
+        return jsonResponse({
+          rows: [
+            {
+              id: 1,
+              title: "Test story",
+              summary: "A story for voice-over tests",
+              link: "https://example.com/story",
+              status: "drafted",
+              draft_id: 501,
+            },
+          ],
+        });
+      }
+      if (url === "/api/drafts/501") {
+        return jsonResponse({
+          text: serverText,
+          created_at: new Date(Date.now() - 3_600_000).toISOString(),
+          input_tokens: 10,
+          output_tokens: 20,
+          estimated_cost: 0,
+        });
+      }
+      if (url === "/api/workspace") return jsonResponse(workspace);
+      if (url === "/api/avatar/syntheses") return jsonResponse(synthesesList);
+      throw new Error(`Unexpected request: ${url} ${init?.method ?? "GET"}`);
+    });
+
+    await openComposer();
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("textbox", { name: "Draft" }) as HTMLTextAreaElement).value,
+      ).toBe(serverText),
+    );
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Draft" }), {
+      target: { value: "My edited script wins after refresh." },
+    });
+    await waitFor(() =>
+      expect(window.localStorage.getItem("ph-draft-text:1")).toContain(
+        "My edited script wins after refresh.",
+      ),
+    );
+
+    cleanup();
+    await openComposer();
+
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("textbox", { name: "Draft" }) as HTMLTextAreaElement).value,
+      ).toBe("My edited script wins after refresh."),
+    );
+  });
+
+  it("flushes a typed script on pagehide before the debounce lands", async () => {
+    await openComposer();
+    fireEvent.change(screen.getByRole("textbox", { name: "Draft" }), {
+      target: { value: "Typed just before the refresh." },
+    });
+    // The 500ms debounce has not fired yet; a refresh must not lose the text.
+    expect(window.localStorage.getItem("ph-draft-text:1")).toBeNull();
+    fireEvent(window, new Event("pagehide"));
+    expect(window.localStorage.getItem("ph-draft-text:1")).toContain(
+      "Typed just before the refresh.",
+    );
+
+    cleanup();
+    await openComposer();
+
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("textbox", { name: "Draft" }) as HTMLTextAreaElement).value,
+      ).toBe("Typed just before the refresh."),
+    );
+  });
+
+  it("saves a generated draft locally at once, before the autosave debounce", async () => {
+    const generatedText = "Generated and saved immediately.";
+    const itemsAfterGenerate = deferredResponse();
+    let itemsCalls = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/items") {
+        itemsCalls += 1;
+        // Hold the post-generation reload open: the generated text is on
+        // screen while /api/items is still in flight.
+        if (itemsCalls > 1) return itemsAfterGenerate.promise;
+        return jsonResponse({
+          rows: [
+            {
+              id: 1,
+              title: "Test story",
+              summary: "A story for voice-over tests",
+              link: "https://example.com/story",
+              status: "pending",
+              draft_id: null,
+            },
+          ],
+        });
+      }
+      if (url === "/api/draft" && init?.method === "POST") {
+        return jsonResponse({
+          text: generatedText,
+          inputTokens: 10,
+          outputTokens: 20,
+          estimatedCost: 0,
+        });
+      }
+      if (url === "/api/drafts/501") {
+        return jsonResponse({
+          text: generatedText,
+          created_at: new Date(Date.now() - 60_000).toISOString(),
+          input_tokens: 10,
+          output_tokens: 20,
+          estimated_cost: 0,
+        });
+      }
+      if (url === "/api/workspace") return jsonResponse(workspace);
+      if (url === "/api/avatar/syntheses") return jsonResponse(synthesesList);
+      throw new Error(`Unexpected request: ${url} ${init?.method ?? "GET"}`);
+    });
+
+    await openComposer();
+    fireEvent.click(screen.getByRole("button", { name: "Draft post" }));
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("textbox", { name: "Draft" }) as HTMLTextAreaElement).value,
+      ).toBe(generatedText),
+    );
+    // Still inside the 500ms debounce window and the reload has not settled,
+    // yet the script must already be in localStorage.
+    expect(window.localStorage.getItem("ph-draft-text:1")).toContain(generatedText);
+
+    itemsAfterGenerate.resolve(
+      jsonResponse({
+        rows: [
+          {
+            id: 1,
+            title: "Test story",
+            summary: "A story for voice-over tests",
+            link: "https://example.com/story",
+            status: "drafted",
+            draft_id: 501,
+          },
+        ],
+      }),
+    );
+  });
+
   it("publishes the composed video to YouTube from the editor", async () => {
     youtubeConnMock.mockReturnValue({
       loading: false,

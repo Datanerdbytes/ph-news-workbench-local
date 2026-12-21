@@ -1382,17 +1382,45 @@ function ComposeWorkspace() {
   // lose pasted/typed text that was never saved as a server draft. Gated
   // on the story's initial load having settled (draftLoadedForId) so the
   // mount-time empty state cannot overwrite a stored script.
+  //
+  // The debounce alone is not enough: a refresh, tab close, or navigation
+  // inside the 500ms window discarded the pending write and the whole
+  // script with it. The latest gated text is stashed in a ref and flushed
+  // synchronously on pagehide / tab-hidden / unmount (localStorage writes
+  // are synchronous, unlike the video draft's IndexedDB saves).
+  const scriptAutosaveStashRef = useRef<{ storyId: number; text: string } | null>(null);
+  const flushScriptAutosave = useCallback(() => {
+    const stash = scriptAutosaveStashRef.current;
+    if (!stash) return;
+    try {
+      writeScriptAutosave(window.localStorage, stash.storyId, stash.text);
+    } catch {
+      // Storage full/blocked: the script simply stays unsaved locally.
+    }
+  }, []);
+
   useEffect(() => {
     if (selectedId == null || draftLoadedForId !== selectedId) return;
+    scriptAutosaveStashRef.current = { storyId: selectedId, text: draft };
     const timer = setTimeout(() => {
-      try {
-        writeScriptAutosave(window.localStorage, selectedId, draft);
-      } catch {
-        // Storage full/blocked: the script simply stays unsaved locally.
-      }
+      flushScriptAutosave();
     }, 500);
     return () => clearTimeout(timer);
-  }, [draft, selectedId, draftLoadedForId]);
+  }, [draft, selectedId, draftLoadedForId, flushScriptAutosave]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushScriptAutosave();
+    };
+    window.addEventListener('pagehide', flushScriptAutosave);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushScriptAutosave);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      // Client-side navigation away: flush whatever the debounce still owes.
+      flushScriptAutosave();
+    };
+  }, [flushScriptAutosave]);
 
   /**
    * User-initiated video removal/clear (Phase 4 polish). Guard the explicit
@@ -2170,6 +2198,15 @@ function ComposeWorkspace() {
         throw new Error(data.error ?? 'The draft could not be generated.');
       }
       setDraft(data.text);
+      // Persist the generated text locally right away, not only via the
+      // debounced autosave: a refresh landing before that timer fires (or
+      // before the reload below settles) must still find the script.
+      scriptAutosaveStashRef.current = { storyId: selected.id, text: data.text };
+      try {
+        writeScriptAutosave(window.localStorage, selected.id, data.text);
+      } catch {
+        // Storage full/blocked: the server draft still carries the text.
+      }
       setStats({
         inputTokens: data.inputTokens,
         outputTokens: data.outputTokens,
