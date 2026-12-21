@@ -28,6 +28,10 @@ import {
   heartbeatAvatarCaptionJob,
   updateAvatarCaptionProgress,
 } from "./caption-queue";
+import {
+  alignWordBoundariesToSilences,
+  detectSilences,
+} from "./caption-alignment";
 import { MAX_AVATAR_OUTPUT_BYTES } from "./config";
 import { getAvatarJob } from "./queue";
 import { hasAvatarHeader } from "./output";
@@ -36,7 +40,13 @@ const FPS = 30;
 const FRAME_BATCH = 15;
 const HEARTBEAT_MS = 30_000;
 const MAX_CAPTION_SECONDS = 600;
-const MAX_CAPTION_OUTPUT_BYTES = 2 * 1024 * 1024 * 1024;
+// VP9 output is bounded by CRF, so this is a sanity ceiling far above any
+// legitimate render (the old ProRes 4444 encode blew through 2 GB on a
+// ~1-minute avatar and every job failed at staging).
+const MAX_CAPTION_OUTPUT_BYTES = 1024 * 1024 * 1024;
+/** ProRes 4444 has no bitrate control (~150 Mbps at 1080p30): a 10-minute
+ * render is ~11 GB, so the MOV cap is sized to the duration limit. */
+const MAX_CAPTION_MOV_OUTPUT_BYTES = 12 * 1024 * 1024 * 1024;
 const CANCELLED_MESSAGE = "Caption render cancelled.";
 
 class CaptionRenderError extends Error {
@@ -158,7 +168,11 @@ async function renderFrameBatch(
   return pngBase64.map((b64) => Buffer.from(b64, "base64"));
 }
 
-// --- Native ffmpeg encode (PNG pipe → ProRes 4444 MOV) ----------------------
+// --- Native ffmpeg encode (PNG pipe → VP9 WebM with alpha) -----------------
+// ProRes 4444 was the original deliverable, but prores_ks has no effective
+// bitrate control: 1080p30 runs ~150 Mbps regardless, so a one-minute
+// avatar produced >2 GB and failed staging outright. VP9 at CRF 30 keeps
+// the alpha channel (alpha_mode=1) at a small fraction of the size.
 
 type CaptionEncode = {
   writePng: (png: Buffer) => Promise<void>;
@@ -171,9 +185,33 @@ function startCaptionEncode(options: {
   sourcePath: string;
   outputPath: string;
   durationSeconds: number;
+  /** mov = ProRes 4444 (huge, desktop-editor alpha); webm = compact VP9 alpha. */
+  outputFormat: "webm" | "mov";
   onProgress: (ratio: number) => void;
   isCancelled: () => Promise<boolean>;
 }): CaptionEncode {
+  const isMov = options.outputFormat === "mov";
+  const videoArgs = isMov
+    ? ["-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le"]
+    : [
+        "-c:v",
+        "libvpx-vp9",
+        "-pix_fmt",
+        "yuva420p",
+        "-crf",
+        "30",
+        "-b:v",
+        "0",
+        "-deadline",
+        "good",
+        "-cpu-used",
+        "2",
+        "-row-mt",
+        "1",
+      ];
+  const audioArgs = isMov
+    ? ["-c:a", "pcm_s16le"]
+    : ["-c:a", "libopus", "-b:a", "128k"];
   const child = spawn(
     "ffmpeg",
     [
@@ -192,14 +230,8 @@ function startCaptionEncode(options: {
       "0:v:0",
       "-map",
       "1:a:0?",
-      "-c:v",
-      "prores_ks",
-      "-profile:v",
-      "4",
-      "-pix_fmt",
-      "yuva444p10le",
-      "-c:a",
-      "pcm_s16le",
+      ...videoArgs,
+      ...audioArgs,
       "-progress",
       "pipe:1",
       "-nostats",
@@ -286,6 +318,49 @@ function startCaptionEncode(options: {
       }
     },
   };
+}
+
+/** Decode an audio file to mono 8 kHz Float32 samples for silence detection. */
+async function decodeMonoSamples(
+  filePath: string,
+): Promise<{ samples: Float32Array; sampleRate: number }> {
+  const sampleRate = 8000;
+  const child = spawn(
+    "ffmpeg",
+    [
+      "-v",
+      "error",
+      "-i",
+      filePath,
+      "-ac",
+      "1",
+      "-ar",
+      String(sampleRate),
+      "-f",
+      "s16le",
+      "-",
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  const chunks: Buffer[] = [];
+  child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
+  let stderr = "";
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr = (stderr + chunk.toString()).slice(-2048);
+  });
+  const code = await new Promise<number>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (exitCode) => resolve(exitCode ?? -1));
+  });
+  if (code !== 0) {
+    throw new Error(`Audio decode failed: ${stderr.trim().slice(-200)}`);
+  }
+  const bytes = Buffer.concat(chunks);
+  const samples = new Float32Array(Math.floor(bytes.length / 2));
+  for (let i = 0; i < samples.length; i += 1) {
+    samples[i] = bytes.readInt16LE(i * 2) / 32768;
+  }
+  return { samples, sampleRate };
 }
 
 async function probeVideoDimensions(
@@ -404,14 +479,13 @@ export async function processAvatarCaptionJob(
       correlationId: job.id,
       includeWordBoundaries: true,
     });
-    const boundaries: TtsWordBoundary[] = synth.wordBoundaries ?? [];
+    let boundaries: TtsWordBoundary[] = synth.wordBoundaries ?? [];
     if (!boundaries.length) {
       throw new CaptionRenderError(
         "The speech service returned no usable word timings for this voice.",
         false,
       );
     }
-    const cues = buildNarrationCaptionCues(boundaries);
 
     await progress(0.08, "Downloading the avatar video…");
     const staged = await stagedFileToTempFile(avatar.blob_url, {
@@ -439,6 +513,31 @@ export async function processAvatarCaptionJob(
         await handle.close();
       }
     }
+
+    // The provider's take is not sample-identical to the reference TTS
+    // (measured on a real avatar: ~0.2s intro offset and ~2% faster,
+    // drifting seconds out of sync by the end). Warp the word timings
+    // onto the avatar audio clock via matched pause landmarks in both
+    // audios. Best-effort: any failure keeps the raw reference timings.
+    await progress(0.09, "Aligning subtitles to the avatar voice…");
+    try {
+      const synthPath = path.join(workDir, "reference-tts.mp3");
+      await writeFile(synthPath, Buffer.from(synth.audio));
+      const [synthDecoded, sourceDecoded] = await Promise.all([
+        decodeMonoSamples(synthPath),
+        decodeMonoSamples(sourcePath),
+      ]);
+      boundaries = alignWordBoundariesToSilences(
+        boundaries,
+        detectSilences(synthDecoded.samples, synthDecoded.sampleRate),
+        detectSilences(sourceDecoded.samples, sourceDecoded.sampleRate),
+        synthDecoded.samples.length / synthDecoded.sampleRate,
+        sourceDecoded.samples.length / sourceDecoded.sampleRate,
+      );
+    } catch {
+      // Fall back to raw reference timings.
+    }
+    const cues = buildNarrationCaptionCues(boundaries);
 
     const probedDuration = await probeVideoDurationSeconds(sourcePath);
     const duration =
@@ -510,13 +609,15 @@ export async function processAvatarCaptionJob(
       { timeout: 30_000 },
     );
 
-    const outputPath = path.join(workDir, "output.mov");
+    const outputFormat = job.output_format === "mov" ? "mov" : "webm";
+    const outputPath = path.join(workDir, `output.${outputFormat}`);
     encode = startCaptionEncode({
       sourcePath,
       outputPath,
+      outputFormat,
       durationSeconds: duration,
       onProgress: (ratio) => {
-        void progress(0.7 + ratio * 0.27, "Encoding ProRes video…");
+        void progress(0.7 + ratio * 0.27, "Encoding captioned video…");
       },
       isCancelled: async () => {
         const row = await getAvatarCaptionJob(job.id, job.workspace_id).catch(() => null);
@@ -573,10 +674,12 @@ export async function processAvatarCaptionJob(
       throw new CaptionRenderError("Caption encoding produced no output.", true);
     }
     const stagedOut = await stageServerFile(
-      `avatars/${job.workspace_id}/${avatar.id}/captions/${job.id}.mov`,
+      `avatars/${job.workspace_id}/${avatar.id}/captions/${job.id}.${outputFormat}`,
       outputPath,
-      "video/quicktime",
-      MAX_CAPTION_OUTPUT_BYTES,
+      outputFormat === "mov" ? "video/quicktime" : "video/webm",
+      outputFormat === "mov"
+        ? MAX_CAPTION_MOV_OUTPUT_BYTES
+        : MAX_CAPTION_OUTPUT_BYTES,
     );
     stagedUrl = stagedOut.url;
     completionAttempted = true;

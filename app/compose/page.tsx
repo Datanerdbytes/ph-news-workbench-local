@@ -14,6 +14,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   CalendarClock,
+  ChevronDown,
   Copy,
   ImagePlus,
   Loader2,
@@ -31,7 +32,7 @@ import {
 import { toast } from 'sonner';
 import { cn } from 'cn';
 import { AppFrame } from '@/components/app-frame';
-import { DEFAULT_FRAME, type VideoFrame } from '@/lib/videos/frame';
+import { aspectPreset, DEFAULT_FRAME, type VideoFrame } from '@/lib/videos/frame';
 import { loadStoredFrame, saveStoredFrame } from '@/lib/videos/frame-storage';
 import { exportFormatLabel } from '@/lib/videos/export-format';
 import { useVideoProjectDraft, type VideoDraftData } from '@/lib/videos/use-video-project-draft';
@@ -61,6 +62,10 @@ import {
 } from '@/components/compose/slideshow-post-preview';
 import { FacebookMark } from '@/components/facebook-mark';
 import { useFacebookConnection } from '@/components/facebook-connection';
+import { useYouTubeConnection } from '@/components/youtube-connection';
+import { useInstagramConnection } from '@/components/instagram-connection';
+import { EditorPublishTargets } from '@/components/compose/editor-publish-targets';
+import { useEditorPublish } from '@/components/compose/use-editor-publish';
 import { FacebookPreview } from '@/components/facebook-preview';
 import {
   FilePicker,
@@ -102,6 +107,7 @@ import {
 } from '@/lib/avatar/jobs';
 import { useAvatarJobPolling } from '@/lib/avatar/use-avatar-job-polling';
 import { shouldDeleteAvatarCompositeAfterPublishFailure } from '@/lib/avatar/publish-cleanup';
+import { deriveFacebookVideoFormat } from '@/lib/publishing/facebook-format';
 import { supportsTransparentAvatarPreview } from '@/lib/avatar/output';
 import { normalizeSpeechText } from '@/lib/tts/text';
 import {
@@ -133,9 +139,16 @@ import {
   trimVideoInBrowser,
 } from '@/lib/reels/browser-normalize';
 import { MAX_BROWSER_AUDIO_STRIP_BYTES } from '@/lib/reels/limits';
-import { isTrimOnly, type EditorTimeline } from '@/lib/videos/edits';
+import { isTrimOnly, timelineDuration, type EditorTimeline } from '@/lib/videos/edits';
 import VideoEditor from '@/components/compose/video-editor/video-editor';
-import { flattenTransparentAvatar } from '@/lib/videos/avatar-video';
+import {
+  fetchValidatedAvatarBlob,
+  flattenTransparentAvatar,
+} from '@/lib/videos/avatar-video';
+import {
+  alignWordBoundariesToSilences,
+  detectSilences,
+} from '@/lib/avatar/caption-alignment';
 import { bakeAndFinalizeNarratedSlideshow } from '@/lib/videos/slideshow';
 import { downloadVideoFile } from '@/lib/videos/download';
 import { DEFAULT_SLIDESHOW_PRESET_ID } from '@/lib/videos/slideshow-presets';
@@ -259,11 +272,21 @@ function ComposeWorkspace() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const facebook = useFacebookConnection();
+  const youtubeConnection = useYouTubeConnection();
+  const instagramConnection = useInstagramConnection();
   const pages = useManagedPages();
   const selectedPage = pages.pages.find((page) => page.id === pages.selected[0]);
   const [, setItems] = useState<QueueItem[]>([]);
   const [selected, setSelected] = useState<QueueItem | null>(null);
   const [draft, setDraft] = useState('');
+  // Collapsible Compose sections (Variant B): script/narration and media
+  // start open; the tall avatar overlay editor starts collapsed behind a
+  // status summary so the page stays short without hiding blockers.
+  const [openSections, setOpenSections] = useState({
+    script: true,
+    avatar: false,
+    media: true,
+  });
   const [stats, setStats] = useState<DraftStats | null>(null);
   const [language, setLanguage] = useState<'en' | 'tl'>('en');
   const [images, setImages] = useState<string[]>([]);
@@ -312,7 +335,12 @@ function ComposeWorkspace() {
     timeline.aRoll.segments?.length ||
     timeline.bRoll.length ||
     timeline.texts.length ||
-    timeline.aRoll.width !== undefined
+    timeline.aRoll.width !== undefined ||
+    // Image clips and placed avatar clips are bake-only edits: without
+    // counting them here, avatar/image-only edits would silently drop out
+    // of the publish/export bake (timeline is only passed when hasEdits).
+    (timeline.images?.length ?? 0) > 0 ||
+    timeline.avatarClips !== undefined
   );
 
   const [animSlots, setAnimSlots] = useState<VideoSlotSelection>({
@@ -484,6 +512,10 @@ function ComposeWorkspace() {
       draftRestoredRef.current = true;
       setVideoFile(draft.videoFile);
       setVideoPreviewUrl(URL.createObjectURL(draft.videoFile));
+      // Re-stage like a fresh attach so publish paths that require the
+      // staged URL (and the proof card's Ready state) work after refresh
+      // without forcing a manual re-attach.
+      void stageVideo(draft.videoFile);
     }
     const restoredTimeline = parseTimelineSnapshot({ ...draft.timeline, version: draft.version });
     if (restoredTimeline) setTimeline(restoredTimeline);
@@ -605,14 +637,55 @@ function ComposeWorkspace() {
         }
         if (cancelled) return;
         let boundaries: TtsWordBoundary[] | undefined;
+        let referenceAudio: Blob | null = null;
         if (response.headers.get('Content-Type')?.includes('multipart/form-data')) {
           const formData = await response.formData();
+          const audioPart = formData.get('audio');
+          if (audioPart instanceof Blob) referenceAudio = audioPart;
           const metadata = formData.get('metadata');
           if (typeof metadata === 'string') {
             let parsed: { wordBoundaries?: unknown };
             try { parsed = JSON.parse(metadata) as { wordBoundaries?: unknown }; }
             catch { clearIfCurrent(); return; }
             boundaries = normalizeTtsWordBoundaries(parsed.wordBoundaries);
+          }
+        }
+        // The provider's take runs ~2% faster than this reference TTS
+        // (plus a small intro offset), so raw timings drift seconds out
+        // of sync by the end. Warp them onto the avatar audio clock via
+        // matched pause landmarks; fall back to raw timings on failure.
+        if (!cancelled && boundaries?.length && referenceAudio) {
+          try {
+            const audioCtx = new AudioContext();
+            try {
+              const synthBuffer = await audioCtx.decodeAudioData(
+                await referenceAudio.arrayBuffer(),
+              );
+              const synthSilences = detectSilences(
+                synthBuffer.getChannelData(0),
+                synthBuffer.sampleRate,
+              );
+              const avatarBlob = await fetchValidatedAvatarBlob(
+                avatarMediaUrl(jobId),
+              );
+              const avatarBuffer = await audioCtx.decodeAudioData(
+                await avatarBlob.arrayBuffer(),
+              );
+              boundaries = alignWordBoundariesToSilences(
+                boundaries,
+                synthSilences,
+                detectSilences(
+                  avatarBuffer.getChannelData(0),
+                  avatarBuffer.sampleRate,
+                ),
+                synthBuffer.duration,
+                avatarBuffer.duration,
+              );
+            } finally {
+              await audioCtx.close().catch(() => {});
+            }
+          } catch {
+            // Keep the raw reference timings.
           }
         }
         if (!cancelled && avatarJobRef.current?.id === jobId) {
@@ -1647,7 +1720,10 @@ function ComposeWorkspace() {
       let finalized: File;
       rendersInFlight.current += 1;
       try {
-        if (videoUrl && videoPreviewUrl) {
+        // The bake reads the preview blob, so gate on the attached file —
+        // not the staged-URL state, which a draft restore leaves null
+        // until re-staging finishes and previously misrouted this branch.
+        if (videoFile && videoPreviewUrl) {
           finalized = await bakeAndFinalizeVideo({
             videoUrl: videoPreviewUrl,
             attachments: animations,
@@ -1742,7 +1818,7 @@ function ComposeWorkspace() {
             },
             videoFrame,
           );
-        } else if (videoUrl && videoPreviewUrl) {
+        } else if (videoFile && videoPreviewUrl) {
           finalized = await bakeAndFinalizeVideo({
             videoUrl: videoPreviewUrl,
             attachments: animations,
@@ -1867,6 +1943,12 @@ function ComposeWorkspace() {
               attachments: animations,
               values: animValues,
               frame: videoFrame,
+              // Same timeline as publishing (splits/moves/mutes/B-roll), so
+              // the downloaded overlay matches the edited preview — this
+              // path previously dropped every timeline edit. Downloads
+              // also record at a lower bitrate to keep the file usable.
+              timeline: hasEdits ? timeline : undefined,
+              videoBitrate: 2_500_000,
               avatarUrl: avatarMediaUrl(avatarJob.id),
               avatarPlacement,
               captionCues: previewSubtitles ? captionCues : undefined,
@@ -1948,6 +2030,9 @@ function ComposeWorkspace() {
         values: animValues,
         frame: videoFrame,
         timeline: hasEdits ? timeline : undefined,
+        // Export downloads are size-sensitive: ~19 MB/min at 2.5 Mbps
+        // instead of ~60 MB/min at the publish-quality 8 Mbps.
+        videoBitrate: 2_500_000,
         avatarUrl: avatarReady && avatarJob?.videoUrl ? avatarMediaUrl(avatarJob.id) : undefined,
         avatarPlacement,
         captionCues: previewSubtitles ? captionCues : undefined,
@@ -2438,13 +2523,22 @@ function ComposeWorkspace() {
     setEditorLocked(true);
     try {
       const finalVideoUrl = await postMediaUrl();
+      const facebookFormat = finalVideoUrl
+        ? deriveFacebookVideoFormat({
+            frameWidth: aspectPreset(videoFrame.presetId).width,
+            frameHeight: aspectPreset(videoFrame.presetId).height,
+            durationSeconds: timelineDuration(timeline, aRollDuration),
+          })
+        : undefined;
       const res = await fetch('/api/publish', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           newsItemId: selected.id,
           message: draft,
-          ...(finalVideoUrl ? { videoUrl: finalVideoUrl } : { imageUrls: images }),
+          ...(finalVideoUrl
+            ? { videoUrl: finalVideoUrl, format: facebookFormat }
+            : { imageUrls: images }),
           ...(avatarReady && avatarJob ? { avatarJobId: avatarJob.id } : {}),
           pageId: pages.selected[0],
         }),
@@ -2552,6 +2646,26 @@ function ComposeWorkspace() {
       !avatarStale &&
       !avatarAction,
   );
+  const scriptSectionSummary =
+    narrationMode === 'avatar'
+      ? `Talking avatar · ${speechSpeed}×`
+      : narrationMode === 'voice'
+        ? `Voice-over · ${voiceOverSpeed}×`
+        : 'Narration off';
+  const avatarSectionSummary = !avatarJob
+    ? 'Not generated yet'
+    : avatarActive
+      ? 'Generating…'
+      : avatarStale
+        ? 'Settings changed — regenerate'
+        : avatarReady
+          ? `Ready${avatarJob.durationSeconds ? ` · ${Math.round(avatarJob.durationSeconds)} sec` : ''}`
+          : 'Not ready';
+  const mediaSectionSummary = videoFile
+    ? `1 video${hasEdits ? ' · edited' : ''}`
+    : images.length
+      ? `${images.length} photo${images.length === 1 ? '' : 's'} attached`
+      : 'No media attached';
   // Legacy-draft avatar resurrection (see beginLegacyAvatarRestore): adopt
   // the fetched ready job once its script matches the composer text. The
   // text arrives asynchronously (story draft load), hence an effect rather
@@ -2621,6 +2735,35 @@ function ComposeWorkspace() {
   // The rail swaps the photo grid for the live slideshow when publish would
   // bake one — the same branch postMediaUrl takes (photos + narration, no
   // attached video).
+  // Cross-posting (YouTube/Instagram) shares the Facebook publish lock:
+  // one in-flight publish at a time, whatever platform it targets.
+  function tryLockEditorPublish(): boolean {
+    if (
+      drafting ||
+      deleting ||
+      publishingRef.current ||
+      schedulingRef.current ||
+      avatarDownloadingRef.current ||
+      editorLockedRef.current
+    ) {
+      return false;
+    }
+    publishingRef.current = true;
+    editorLockSequence.current += 1;
+    editorLockedRef.current = true;
+    setEditorLocked(true);
+    setPublishing(true);
+    return true;
+  }
+
+  function unlockEditorPublish() {
+    setPublishing(false);
+    publishingRef.current = false;
+    editorLockedRef.current = false;
+    setEditorLocked(false);
+  }
+
+
   const bakesSlideshow = Boolean(
     images.length && !videoFile && (voiceOverReady || avatarReady)
   );
@@ -2762,6 +2905,48 @@ function ComposeWorkspace() {
     narrationUnavailableReason =
       'Regenerate the voice-over for the updated draft or settings';
   }
+
+  const editorPublish = useEditorPublish({
+    draft,
+    storyTitle: selected?.title ?? null,
+    hasVideo: Boolean(videoFile),
+    firstImageUrl: images[0] ?? null,
+    narrationUnavailableReason: narrationUnavailableReason ?? null,
+    frameWidth: aspectPreset(videoFrame.presetId).width,
+    frameHeight: aspectPreset(videoFrame.presetId).height,
+    durationSeconds: timelineDuration(timeline, aRollDuration),
+    resolveVideoUrl: () => postMediaUrl(),
+    tryLock: tryLockEditorPublish,
+    unlock: unlockEditorPublish,
+  });
+
+  const youtubePublishConnection = {
+    connected: youtubeConnection.connected,
+    loading: youtubeConnection.loading,
+    connecting: youtubeConnection.connecting,
+    configured: youtubeConnection.configured,
+    accountName: youtubeConnection.account?.name ?? null,
+    onConnect: youtubeConnection.connect,
+  };
+  const instagramPublishConnection = {
+    connected: instagramConnection.connected,
+    loading: instagramConnection.loading,
+    connecting: instagramConnection.connecting,
+    configured: instagramConnection.configured,
+    accountName: instagramConnection.ig
+      ? `@${instagramConnection.ig.username}`
+      : null,
+    onConnect: instagramConnection.connect,
+  };
+
+  const facebookPublishConnection = {
+    connected: facebook.connected,
+    loading: facebook.loading,
+    connecting: facebook.connecting,
+    configured: facebook.configured,
+    accountName: facebook.page?.name ?? null,
+    onConnect: facebook.connect,
+  };
 
   const canPublish = facebook.scopes.includes('pages_manage_posts');
   const publishHint = facebook.loading
@@ -2928,6 +3113,23 @@ function ComposeWorkspace() {
                         started empty. Select the story again to retry.
                       </p>
                     )}
+                    <section aria-label="Script and narration" className="border-t border-border/60 pt-1 first:border-t-0 first:pt-0">
+                      <h3>
+                        <button
+                          type="button"
+                          className="flex w-full items-center gap-2 py-2.5 text-left"
+                          aria-expanded={openSections.script}
+                          aria-controls="compose-section-script-body"
+                          onClick={() => setOpenSections((prev) => ({ ...prev, script: !prev.script }))}
+                        >
+                          <span className="text-[13px] font-semibold">Script &amp; narration</span>
+                          <span className="min-w-0 flex-1 truncate text-[11px] font-normal text-muted-foreground">
+                            {scriptSectionSummary}
+                          </span>
+                          <ChevronDown className={cn('size-4 shrink-0 text-muted-foreground transition-transform', !openSections.script && '-rotate-90')} aria-hidden="true" />
+                        </button>
+                      </h3>
+                      <div id="compose-section-script-body" hidden={!openSections.script}>
                     <div className="compose-proof__writing">
                       <textarea
                         value={draft}
@@ -3088,6 +3290,33 @@ function ComposeWorkspace() {
                           }
                         />
                       ) : null}
+                      </div>
+                    </div>
+                      </div>
+                    </section>
+                    {narrationMode === 'avatar' ? (
+                      <section aria-label="Talking avatar overlay" className="mt-2 border-t border-border/60 pt-1">
+                        <h3>
+                          <button
+                            type="button"
+                            className="flex w-full items-center gap-2 py-2.5 text-left"
+                            aria-expanded={openSections.avatar}
+                            aria-controls="compose-section-avatar-body"
+                            onClick={() => setOpenSections((prev) => ({ ...prev, avatar: !prev.avatar }))}
+                          >
+                            <span className="text-[13px] font-semibold">Avatar overlay</span>
+                            <span className="min-w-0 flex-1 truncate text-[11px] font-normal text-muted-foreground">
+                              {avatarSectionSummary}
+                            </span>
+                            <ChevronDown className={cn('size-4 shrink-0 text-muted-foreground transition-transform', !openSections.avatar && '-rotate-90')} aria-hidden="true" />
+                          </button>
+                        </h3>
+                        <div id="compose-section-avatar-body" hidden={!openSections.avatar}>
+                          {!(avatarReady && hasMedia && avatarJob?.videoUrl) ? (
+                            <p className="pb-3 text-[11px] leading-relaxed text-muted-foreground">
+                              Generate the avatar video in Script &amp; narration, then place it over your footage here.
+                            </p>
+                          ) : null}
                       {avatarReady && hasMedia && avatarJob?.videoUrl ? (
                         <AvatarOverlayEditor
                           avatarUrl={avatarMediaUrl(avatarJob.id)}
@@ -3112,10 +3341,28 @@ function ComposeWorkspace() {
                           downloadError={avatarDownloadError || null}
                         />
                       ) : null}
-                      </div>
-                    </div>
+                        </div>
+                      </section>
+                    ) : null}
                   </div>
 
+                  <section aria-label="Media and animations" className="mt-2 border-t border-border/60 pt-1">
+                    <h3>
+                      <button
+                        type="button"
+                        className="flex w-full items-center gap-2 px-[clamp(1rem,3vw,1.5rem)] py-2.5 text-left"
+                        aria-expanded={openSections.media}
+                        aria-controls="compose-section-media-body"
+                        onClick={() => setOpenSections((prev) => ({ ...prev, media: !prev.media }))}
+                      >
+                        <span className="text-[13px] font-semibold">Media &amp; animations</span>
+                        <span className="min-w-0 flex-1 truncate text-[11px] font-normal text-muted-foreground">
+                          {mediaSectionSummary}
+                        </span>
+                        <ChevronDown className={cn('size-4 shrink-0 text-muted-foreground transition-transform', !openSections.media && '-rotate-90')} aria-hidden="true" />
+                      </button>
+                    </h3>
+                    <div id="compose-section-media-body" hidden={!openSections.media}>
                   <div className="compose-media">
                     <div className="compose-media__header">
                       <h3>Attachments</h3>
@@ -3355,6 +3602,8 @@ function ComposeWorkspace() {
                     )}
                   </div>
 
+                    </div>
+                  </section>
                   <div className="compose-actions">
                     <div className="w-full">
                       <PageSelector
@@ -3761,6 +4010,18 @@ function ComposeWorkspace() {
         captionStyleId={captionStyleId}
         captionFontScale={captionFontScale}
         onCaptionFontScaleChange={setCaptionFontScale}
+        publishDraft={draft}
+        publishStoryTitle={selected?.title ?? null}
+        publishBusyPlatform={editorPublish.busyPlatform}
+        publishDisabled={
+          editorLocked || publishing || drafting || scheduling || deleting
+        }
+        youtubeConnection={youtubePublishConnection}
+        instagramConnection={instagramPublishConnection}
+        onPublishYouTube={() => void editorPublish.publishYouTube()}
+        onPublishInstagram={() => void editorPublish.publishInstagram()}
+        facebookConnection={facebookPublishConnection}
+        onPublishFacebook={() => void publish()}
       />
       <AssistantChat
         draft={draft}

@@ -40,7 +40,10 @@ import {
   fetchLatestAvatarCaptionJob,
   triggerAvatarCaptionDownload,
 } from "@/lib/avatar/caption-client";
-import type { PublicAvatarCaptionJob } from "@/lib/avatar/caption-jobs";
+import type {
+  AvatarCaptionOutputFormat,
+  PublicAvatarCaptionJob,
+} from "@/lib/avatar/caption-jobs";
 import { downloadVideoFile } from "@/lib/videos/download";
 import {
   normalizeCaptionFontScale,
@@ -75,7 +78,7 @@ type TalkingAvatarPanelProps = {
   onRemove: () => void;
   captionStyleId?: NarrationCaptionStyleId;
   /**
-   * Subtitle-size scale for the server-side captioned MOV, matching the
+   * Subtitle-size scale for the server-side captioned WebM, matching the
    * preview slider. Omitted renders at the 100% default.
    */
   captionFontScale?: number;
@@ -158,8 +161,16 @@ export function TalkingAvatarPanel({
   const [captionLocalError, setCaptionLocalError] = useState<string | null>(
     null,
   );
+  // Deliverable container: compact VP9 WebM by default; ProRes MOV for
+  // desktop editors that ignore VP9 alpha (at ~150 Mbps, very large).
+  const [captionFormat, setCaptionFormat] =
+    useState<AvatarCaptionOutputFormat>("webm");
   const captionForCurrentJob =
-    jobId && captionJob?.avatarJobId === jobId ? captionJob : null;
+    jobId &&
+    captionJob?.avatarJobId === jobId &&
+    (captionJob.outputFormat ?? "webm") === captionFormat
+      ? captionJob
+      : null;
   const captionedActive = Boolean(
     captionForCurrentJob?.status === "queued" ||
       captionForCurrentJob?.status === "running",
@@ -209,12 +220,12 @@ export function TalkingAvatarPanel({
   }, [jobId]);
 
   // Load any existing server render for this job (e.g. started from
-  // another browser) so a finished MOV is immediately downloadable.
+  // another browser) so a finished render is immediately downloadable.
   useEffect(() => {
     if (!jobId || !transparentPreview || job?.status !== "completed") return;
     let cancelled = false;
     const sequence = ++captionedSequence.current;
-    void fetchLatestAvatarCaptionJob(jobId)
+    void fetchLatestAvatarCaptionJob(jobId, captionFormat)
       .then((latest) => {
         if (
           cancelled ||
@@ -230,7 +241,7 @@ export function TalkingAvatarPanel({
       cancelled = true;
       captionedSequence.current += 1;
     };
-  }, [jobId, transparentPreview, job?.status]);
+  }, [jobId, transparentPreview, job?.status, captionFormat]);
 
   // Poll while a server render is queued/running; on completion, trigger
   // the download the user asked for (and only then — never auto-download
@@ -330,13 +341,14 @@ export function TalkingAvatarPanel({
     setCaptionLocalError(null);
     try {
       // The worker fetches word timings itself, renders frames in
-      // headless Chromium, and encodes ProRes 4444 MOV with native
+      // headless Chromium, and encodes VP9 WebM with alpha using native
       // ffmpeg — the tab only polls status (see effect above), which
       // triggers the download when the render completes.
       const enqueued = await enqueueAvatarCaptionJob(
         job.id,
         captionStyleId ?? "bounce",
         captionFontScale,
+        captionFormat,
       );
       if (!isCurrent()) return;
       pendingCaptionDownloadRef.current = enqueued.id;
@@ -709,14 +721,37 @@ export function TalkingAvatarPanel({
             {transparentPreview ? (
               <p className="text-xs leading-5 text-muted-foreground">
                 WebM keeps the transparent background. Some players and editors
-                (including DaVinci Resolve) show its alpha channel as black;
-                use the ProRes download below for those, or an alpha-aware
-                editor for this WebM.
+                (including older DaVinci Resolve versions) show its alpha
+                channel as black — check your editor supports VP9 alpha.
               </p>
             ) : null}
             {canDownloadCaptioned || captionedActive ? (
               <>
                 <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    role="group"
+                    aria-label="Captioned download format"
+                    className="flex items-center gap-0.5 rounded-lg border border-border p-0.5"
+                  >
+                    {(
+                      [
+                        ["webm", "WebM"],
+                        ["mov", "MOV ProRes"],
+                      ] as const
+                    ).map(([format, label]) => (
+                      <Button
+                        key={format}
+                        type="button"
+                        size="sm"
+                        variant={captionFormat === format ? "secondary" : "ghost"}
+                        aria-pressed={captionFormat === format}
+                        disabled={disabled || busy || downloading || captionedActive}
+                        onClick={() => setCaptionFormat(format)}
+                      >
+                        {label}
+                      </Button>
+                    ))}
+                  </div>
                   <Button
                     type="button"
                     variant="outline"
@@ -734,7 +769,7 @@ export function TalkingAvatarPanel({
                     )}
                     {captionedActive
                       ? `Rendering avatar with subtitles… ${Math.round((captionedProgress ?? 0) * 100)}%`
-                      : "Download avatar with subtitles (.mov)"}
+                      : `Download avatar with subtitles (.${captionFormat})`}
                   </Button>
                   {captionedActive ? (
                     <Button
@@ -754,11 +789,9 @@ export function TalkingAvatarPanel({
                   id="avatar-captioned-download-help"
                   className="text-xs leading-5 text-muted-foreground"
                 >
-                  Rendered on the server with the animated subtitles burned
-                  in and alpha preserved, as a ProRes 4444 MOV for editors
-                  such as DaVinci Resolve or Premiere. Progress updates here
-                  while this page stays open; a finished render stays
-                  available to download.
+                  {captionFormat === "mov"
+                    ? "Rendered on the server with subtitles burned in and alpha preserved, as ProRes 4444 MOV for desktop editors that ignore WebM alpha (e.g. CapCut desktop, DaVinci). Large: about 1 GB per minute at 1080p. Progress updates here while this page stays open; a finished render stays available to download."
+                    : "Rendered on the server with the animated subtitles burned in and alpha preserved, as a compact VP9 WebM. Progress updates here while this page stays open; a finished render stays available to download."}
                 </p>
               </>
             ) : null}
@@ -777,7 +810,7 @@ export function TalkingAvatarPanel({
                 This avatar&apos;s voice has no word timing, so animated
                 subtitles can&apos;t be burned in. Pick a voice with word
                 timing (like Ava or Christopher) above and regenerate — the
-                captioned ProRes download will appear here.
+                captioned WebM download will appear here.
               </p>
             ) : null}
           </div>
