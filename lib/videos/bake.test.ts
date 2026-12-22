@@ -1116,6 +1116,35 @@ describe("bakeVideoAnimation playback lifecycle", () => {
     await expect(bake).resolves.toBeInstanceOf(Blob);
   });
 
+  it("lets a lagging legacy avatar reach its own end instead of pausing it at the tail", async () => {
+    avatar.duration = 1;
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const bake = bakeVideoAnimation({
+      videoUrl: "blob:test",
+      attachments: [],
+      values: {},
+      avatarUrl: "blob:avatar",
+    });
+    await vi.waitFor(() => expect(frames).toHaveLength(1));
+    (avatar as unknown as { paused: boolean }).paused = false;
+
+    // The footage ends first; the avatar element is still a frame shy of its
+    // own end and playing. Pausing it here would swallow its `ended` event.
+    video.currentTime = 1;
+    avatar.currentTime = 0.96;
+    now = 1_100;
+    frames.shift()?.(1_100);
+
+    expect(avatar.pause).not.toHaveBeenCalled();
+    expect(recorders[0].state).toBe("recording");
+
+    // The element finishes on its own; the bake must still be listening.
+    avatar.currentTime = 1;
+    avatar.onended?.();
+    await expect(bake).resolves.toBeInstanceOf(Blob);
+  });
+
   it("rejects avatar composites beyond the ten-minute cap before recording", async () => {
     avatar.duration = 601;
     await expect(

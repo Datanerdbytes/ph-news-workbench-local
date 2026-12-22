@@ -1002,6 +1002,16 @@ export async function bakeVideoAnimation(
           rawAvatarActiveClip && avatarEnded && rawAvatarActiveClip.id === avatarEndedClipId
             ? null
             : rawAvatarActiveClip;
+        // Legacy bakes have one implicit clip spanning the avatar's own
+        // length, so its window closes on the same clock beat the element
+        // reaches its end. A lagging avatar must keep playing through that
+        // closed window: pausing it would swallow its `ended` event and leave
+        // finishIfReady waiting forever. Explicit clips still pause in gaps
+        // and trailing space because they may not play to source end.
+        const legacyAvatarPastTail =
+          !avatarClipsExplicit &&
+          avatarClips.length > 0 &&
+          timelineTime >= avatarTail;
         const avatarSourceTime = avatar
           ? avatarSourceTimeAt(sharedAvatarClips, timelineTime)
           : null;
@@ -1117,7 +1127,7 @@ export async function bakeVideoAnimation(
               // Idempotent while ducked; re-ducks when a window reopens
               // after a gap restored the footage volume.
               audioMix.startAvatar();
-            } else if (!avatar.paused) {
+            } else if (!avatar.paused && !legacyAvatarPastTail) {
               avatar.pause();
               audioMix.restoreOriginalAudio();
             }
@@ -1271,7 +1281,10 @@ export async function bakeVideoAnimation(
           finish(new Error('The attached video stopped playing during the bake.'));
           return;
         }
-        if (avatar && !avatarEnded && !avatarActiveClip) {
+        const avatarAwaitingProgress = Boolean(
+          avatarActiveClip || legacyAvatarPastTail,
+        );
+        if (avatar && !avatarEnded && !avatarAwaitingProgress) {
           // Paused in a gap (or before/after every clip): not a stall.
           // Keep the progress clock fresh so re-entering a window that
           // replays earlier source isn't mistaken for stopped media.
@@ -1283,7 +1296,7 @@ export async function bakeVideoAnimation(
         } else if (
           avatar &&
           !avatarEnded &&
-          avatarActiveClip &&
+          avatarAwaitingProgress &&
           playbackStartedAt !== null &&
           now - Math.max(lastAvatarProgressAt, progressStart) > 15_000
         ) {
