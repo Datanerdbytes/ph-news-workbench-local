@@ -288,12 +288,30 @@ jobs:
           docker run --rm ${{ env.IMAGE }}:${{ env.IMAGE_SHA }} \
             sh -c 'bwrap --version && bwrap --unshare-all --ro-bind / / echo sandbox-ok || echo "SANDBOX UNAVAILABLE on this runtime" '
 
+      # Reporting, not a gate: code scanning requires a paid GitHub Code
+      # Security licence on private repositories, so this upload fails with
+      # "Resource not accessible by integration" where that licence is absent
+      # — even when the scan above passed. The scan step is the gate
+      # (exit-code); never let the tab upload red the pipeline. If Code
+      # Security is ever enabled, this step starts succeeding unchanged.
       - name: Upload the scan results
         if: always() && hashFiles('trivy-results.sarif') != ''
+        continue-on-error: true
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-results.sarif
           category: trivy-image
+
+      # Keep the SARIF itself on the run so findings stay inspectable when
+      # the code-scanning tab above is unavailable.
+      - name: Keep the scan results
+        if: always() && hashFiles('trivy-results.sarif') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-results-${{ env.IMAGE_SHA }}
+          path: trivy-results.sarif
+          if-no-files-found: ignore
+          retention-days: 7
 
   e2e:
     name: E2E against the production container
