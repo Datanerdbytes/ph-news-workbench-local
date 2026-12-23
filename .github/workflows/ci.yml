@@ -88,7 +88,11 @@ jobs:
   test:
     name: Unit & integration tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The DB regression-schema preparation alone takes ~15m (every
+    # migrate-*.mjs replayed through the wsproxy), so the old 20m cap left
+    # ~90s of headroom over a green baseline — ordinary runner variance
+    # cancelled an otherwise-passing job and cascaded into Docker/E2E skips.
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:17-alpine
