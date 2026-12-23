@@ -17,14 +17,24 @@ export const SECRET_INFOS = {
   tiktokToken: 'tiktok-token',
 } as const;
 
-function encryptionKey(info: string): Buffer {
-  const secret = process.env.BETTER_AUTH_SECRET;
-  if (!secret) {
+function encryptionKey(info: string, secret?: string): Buffer {
+  const master = secret ?? process.env.BETTER_AUTH_SECRET;
+  if (!master) {
     throw new Error('BETTER_AUTH_SECRET is required to store encrypted secrets.');
   }
   return Buffer.from(
-    hkdfSync('sha256', secret, 'ph-news-workbench', info, 32)
+    hkdfSync('sha256', master, 'ph-news-workbench', info, 32)
   );
+}
+
+// Writes always use BETTER_AUTH_SECRET. Reads additionally fall back to
+// BETTER_AUTH_SECRET_PREVIOUS so rotating the secret (or pointing a local
+// checkout at a database whose tokens were encrypted under an older secret)
+// does not strand every stored token as "unreadable".
+function decryptionSecrets(): string[] {
+  const current = process.env.BETTER_AUTH_SECRET;
+  const previous = process.env.BETTER_AUTH_SECRET_PREVIOUS;
+  return [...new Set([current, previous].filter((secret): secret is string => Boolean(secret)))];
 }
 
 export function encryptSecret(secret: string, info: string): string {
@@ -54,17 +64,30 @@ export function decryptSecret(payload: string, info: string): string {
     throw new Error('Stored secret is not readable.');
   }
 
-  const decipher = createDecipheriv(
-    ALGORITHM,
-    encryptionKey(info),
-    Buffer.from(iv, 'base64url')
-  );
-  decipher.setAuthTag(tagBytes);
+  const secrets = decryptionSecrets();
+  if (!secrets.length) {
+    throw new Error('BETTER_AUTH_SECRET is required to store encrypted secrets.');
+  }
 
-  return Buffer.concat([
-    decipher.update(Buffer.from(ciphertext, 'base64url')),
-    decipher.final(),
-  ]).toString('utf8');
+  let firstError: unknown;
+  for (const secret of secrets) {
+    try {
+      const decipher = createDecipheriv(
+        ALGORITHM,
+        encryptionKey(info, secret),
+        Buffer.from(iv, 'base64url')
+      );
+      decipher.setAuthTag(tagBytes);
+
+      return Buffer.concat([
+        decipher.update(Buffer.from(ciphertext, 'base64url')),
+        decipher.final(),
+      ]).toString('utf8');
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  throw firstError;
 }
 
 export function encryptToken(token: string): string {
