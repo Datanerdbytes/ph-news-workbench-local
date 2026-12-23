@@ -9,7 +9,14 @@ import {
   type PumpStatusValue,
 } from '@/lib/live/pump-state';
 import { runnerMode } from '@/lib/live/runner-config';
-import { requirePublishingConnection } from '@/lib/publishing/connection';
+import {
+  resolveLiveStreamToken,
+  resolvePageToken,
+} from '@/lib/facebook-page-token';
+import {
+  listManagedPages,
+  requirePublishingConnection,
+} from '@/lib/publishing/connection';
 import { facebookErrorResponse } from '@/lib/publishing/errors';
 import {
   createPageLiveVideo,
@@ -40,6 +47,7 @@ export function isArchivedLiveStatus(status: string) {
 
 type StreamRow = {
   id: number;
+  page_id: string | null;
   facebook_video_id: string;
   title: string;
   description: string | null;
@@ -74,6 +82,7 @@ function toStream(row: StreamRow) {
   }
   return {
     id: row.id,
+    pageId: row.page_id ?? null,
     facebookVideoId: row.facebook_video_id,
     title: row.title,
     description: row.description ?? '',
@@ -108,7 +117,7 @@ async function loadRows(
   pollIds: number[] | null
 ): Promise<StreamRow[]> {
   const rows = (await sql`
-    SELECT id, facebook_video_id, title, description, status, stream_key,
+    SELECT id, page_id, facebook_video_id, title, description, status, stream_key,
            secure_stream_url, permalink_url, planned_start_time, created_at,
            source_url, source_mode, pump_status, pump_started_at, pump_error
     FROM live_streams
@@ -122,7 +131,15 @@ async function loadRows(
     for (const row of rows) {
       if (isArchivedLiveStatus(row.status)) continue;
       try {
-        const live = await fetchPageLiveVideo(row.facebook_video_id, accessToken);
+        // A stream broadcast on a specific Page must be re-read with that
+        // Page's token — another Page's token cannot see the video.
+        const token = await resolveLiveStreamToken(
+          workspaceId,
+          row.page_id,
+          accessToken
+        );
+        if (!token) continue;
+        const live = await fetchPageLiveVideo(row.facebook_video_id, token);
         row.status = live.status;
         row.title = live.title || row.title;
         row.description = live.description || row.description;
@@ -295,10 +312,45 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: schedule.error }, { status: 400 });
   }
 
+  // Which Page goes live. Absent pageId keeps the legacy connection Page;
+  // an explicit pageId (the Live page picker, same selection as Post) must
+  // name a Page connected to this workspace and acts with that Page's token.
+  const requestedPageId = readText(body?.pageId, 64);
+  let target = {
+    id: connection.pageId,
+    name: connection.pageName,
+    accessToken: connection.accessToken,
+  };
+  if (requestedPageId && requestedPageId !== connection.pageId) {
+    const pages = await listManagedPages(access.workspace.id);
+    const page = pages.find((candidate) => candidate.id === requestedPageId);
+    if (!page) {
+      return NextResponse.json(
+        {
+          error:
+            'That Facebook Page is not connected to this workspace. Reconnect the Page to add it.',
+          code: 'not_connected',
+        },
+        { status: 400 }
+      );
+    }
+    const token = await resolvePageToken(access.workspace.id, requestedPageId);
+    if (!token) {
+      return NextResponse.json(
+        {
+          error: 'The stored Page token is unreadable. Reconnect the Page.',
+          code: 'not_connected',
+        },
+        { status: 409 }
+      );
+    }
+    target = { id: page.id, name: page.name, accessToken: token };
+  }
+
   try {
     const live = await createPageLiveVideo({
-      pageId: connection.pageId,
-      accessToken: connection.accessToken,
+      pageId: target.id,
+      accessToken: target.accessToken,
       title,
       description,
       plannedStartTime: schedule.unix,
@@ -312,14 +364,15 @@ export async function POST(request: Request) {
 
     const rows = (await sql`
       INSERT INTO live_streams
-        (workspace_id, facebook_video_id, title, description, status,
+        (workspace_id, page_id, facebook_video_id, title, description, status,
          stream_key, secure_stream_url, permalink_url, planned_start_time,
          source_url, source_audio_url, source_mode, created_by)
       VALUES
-        (${access.workspace.id}, ${live.id}, ${live.title}, ${live.description},
+        (${access.workspace.id}, ${target.id}, ${live.id}, ${live.title}, ${live.description},
          ${live.status}, ${storedKey}, ${secure.base}, ${live.permalink},
          ${planned}, ${sourceUrl || null}, ${audioUrl || null}, ${sourceMode}, ${access.user.id})
       ON CONFLICT (workspace_id, facebook_video_id) DO UPDATE SET
+        page_id = EXCLUDED.page_id,
         title = EXCLUDED.title,
         description = EXCLUDED.description,
         status = EXCLUDED.status,
@@ -331,7 +384,7 @@ export async function POST(request: Request) {
         source_audio_url = EXCLUDED.source_audio_url,
         source_mode = EXCLUDED.source_mode,
         updated_at = now()
-      RETURNING id, facebook_video_id, title, description, status, stream_key,
+      RETURNING id, page_id, facebook_video_id, title, description, status, stream_key,
                 secure_stream_url, permalink_url, planned_start_time, created_at,
                 source_url, source_mode, pump_status, pump_started_at, pump_error
     `) as unknown as StreamRow[];
@@ -347,7 +400,7 @@ export async function POST(request: Request) {
       scheduledFor: schedule.unix ? new Date(schedule.unix * 1000) : null,
       results: [
         {
-          page: { id: connection.pageId, name: connection.pageName },
+          page: { id: target.id, name: target.name },
           ok: true,
           id: live.id,
           permalink: live.permalink ?? null,
@@ -358,7 +411,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         stream: { ...toStream(rows[0]), streamKey: secure.key },
-        page: { id: connection.pageId, name: connection.pageName },
+        page: { id: target.id, name: target.name },
       },
       { status: 201 }
     );

@@ -17,12 +17,14 @@ import { cn } from 'cn';
 import {
   ComposerCard,
   FieldLabel,
+  PageSelector,
   PublishPage,
   ScheduleField,
   defaultScheduleValue,
   inputClass,
   textareaClass,
 } from '@/components/publishing/publish-page';
+import { useManagedPages } from '@/components/publishing/page-selection';
 import { resolveScheduledFor } from '@/lib/publishing/schedule';
 import {
   MediaPreviewCard,
@@ -92,6 +94,9 @@ const DIRECT_SOURCE_PATTERN = /^https?:\/\/\S+\.(mp4|webm)(?:[?#]|$)/i;
 const PREVIEW_TIMEOUT_MS = 90_000;
 
 export default function LivePage() {
+  // Same workspace-wide Page selection as Post/Photos/etc. — the sidebar,
+  // composers and this picker all show and switch the same Page.
+  const pages = useManagedPages();
   const [streams, setStreams] = useState<Stream[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -304,6 +309,7 @@ export default function LivePage() {
           sourceUrl: sourceUrlForCreate,
           audioUrl: audioUrlForCreate,
           mode: resolvedSource?.mode ?? 'direct',
+          pageId: pages.selected[0],
         }),
       });
       const data = await res.json().catch(() => null);
@@ -316,7 +322,9 @@ export default function LivePage() {
       setResolvedSource(null);
       setResolveError('');
       toast.success('Live stream created', {
-        description: 'Copy the server URL and stream key into your encoder.',
+        description: data.page?.name
+          ? `On ${data.page.name} — copy the server URL and stream key into your encoder.`
+          : 'Copy the server URL and stream key into your encoder.',
       });
       await load();
     } catch (error) {
@@ -495,6 +503,13 @@ export default function LivePage() {
                 </p>
               )}
             </div>
+            <PageSelector
+              pages={pages.pages}
+              selected={pages.selected}
+              onSelect={pages.selectOne}
+              loading={pages.loading}
+              disabled={busy}
+            />
             <ScheduleField
               enabled={scheduleOn}
               onEnabled={setScheduleOn}

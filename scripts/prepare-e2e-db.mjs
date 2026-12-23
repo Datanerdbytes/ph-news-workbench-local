@@ -193,6 +193,7 @@ const requiredColumns = [
   ["youtube_transcripts", "segments"],
   ["youtube_transcripts", "plain_text"],
   ["youtube_transcript_usage_daily", "credits_reserved"],
+  ["live_streams", "page_id"],
   ["live_streams", "source_url"],
   ["live_streams", "source_mode"],
   ["live_streams", "pump_status"],

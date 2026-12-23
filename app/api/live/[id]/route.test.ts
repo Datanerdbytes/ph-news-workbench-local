@@ -56,7 +56,7 @@ beforeEach(() => {
   managerMock.stop.mockReturnValue({ ok: true, wasRunning: true });
   sqlMock.mockImplementation(async (...args: unknown[]) => {
     const text = queryText(args);
-    if (text.includes('SELECT id, facebook_video_id')) return [live];
+    if (text.includes('SELECT id, page_id, facebook_video_id')) return [live];
     return [];
   });
 });
@@ -71,7 +71,7 @@ describe('DELETE /api/live/[id]', () => {
     });
     sqlMock.mockImplementation(async (...args: unknown[]) => {
       const text = queryText(args);
-      if (text.includes('SELECT id, facebook_video_id')) return [live];
+      if (text.includes('SELECT id, page_id, facebook_video_id')) return [live];
       if (text.includes("SET status = 'ENDED'")) events.push('db:ended');
       return [];
     });

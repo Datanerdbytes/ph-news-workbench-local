@@ -267,6 +267,7 @@ CREATE TABLE IF NOT EXISTS tiktok_connections (
 CREATE TABLE IF NOT EXISTS live_streams (
   id SERIAL PRIMARY KEY,
   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  page_id TEXT,
   facebook_video_id TEXT NOT NULL,
   title TEXT NOT NULL,
   description TEXT,

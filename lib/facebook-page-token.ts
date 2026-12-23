@@ -57,6 +57,23 @@ export async function resolvePageToken(
 }
 
 /**
+ * Token for acting on one stored live stream. Streams created before
+ * per-Page live targeting carry no page_id and keep using the legacy
+ * connection token (the Page they were created on). A stream with a page_id
+ * resolves that Page's own token; null means that Page's credential is
+ * unreadable, so callers must fail loudly instead of acting through a
+ * different Page's token.
+ */
+export async function resolveLiveStreamToken(
+  workspaceId: string,
+  streamPageId: string | null | undefined,
+  legacyToken: string
+): Promise<string | null> {
+  if (!streamPageId) return legacyToken;
+  return resolvePageToken(workspaceId, streamPageId);
+}
+
+/**
  * Get the primary Page for a workspace.
  * Priority: primary managed page → first managed page → legacy connection.
  */

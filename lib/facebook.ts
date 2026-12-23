@@ -33,12 +33,26 @@ export const FACEBOOK_SCOPES = [
 export class FacebookApiError extends Error {
   readonly code?: number;
   readonly ambiguous: boolean;
+  // Graph's own plain-language explanation (error_user_title/error_user_msg),
+  // when it sends one — e.g. "You're not eligible to go live" for a Page that
+  // is too new. The raw message is often just "Permissions error", which on
+  // its own sends people down a reconnect loop that cannot fix eligibility.
+  readonly userTitle?: string;
+  readonly userMessage?: string;
 
-  constructor(message: string, code?: number, ambiguous = false) {
+  constructor(
+    message: string,
+    code?: number,
+    ambiguous = false,
+    userTitle?: string,
+    userMessage?: string
+  ) {
     super(message);
     this.name = 'FacebookApiError';
     this.code = code;
     this.ambiguous = ambiguous;
+    this.userTitle = userTitle;
+    this.userMessage = userMessage;
   }
 }
 
@@ -61,8 +75,28 @@ type PermissionNode = {
 };
 
 export type GraphErrorBody = {
-  error?: { message?: string; code?: number; type?: string };
+  error?: {
+    message?: string;
+    code?: number;
+    type?: string;
+    error_user_title?: string;
+    error_user_msg?: string;
+  };
 };
+
+function toFacebookApiError(
+  error: GraphErrorBody['error'],
+  fallback: string,
+  ambiguous = false
+): FacebookApiError {
+  return new FacebookApiError(
+    error?.message ?? fallback,
+    error?.code,
+    ambiguous,
+    error?.error_user_title,
+    error?.error_user_msg
+  );
+}
 
 export type ConnectedFacebookPage = {
   id: string;
@@ -147,9 +181,9 @@ export async function graphRequest<T>(
     | null;
 
   if (!response.ok || body?.error) {
-    throw new FacebookApiError(
-      body?.error?.message ?? `Facebook request failed (${response.status}).`,
-      body?.error?.code
+    throw toFacebookApiError(
+      body?.error,
+      `Facebook request failed (${response.status}).`
     );
   }
 
@@ -189,9 +223,9 @@ export async function graphDelete(
     | null;
 
   if (!response.ok || body?.error) {
-    throw new FacebookApiError(
-      body?.error?.message ?? `Facebook request failed (${response.status}).`,
-      body?.error?.code
+    throw toFacebookApiError(
+      body?.error,
+      `Facebook request failed (${response.status}).`
     );
   }
 
@@ -571,9 +605,9 @@ export async function graphGet<T>(
     | null;
 
   if (!response.ok || body?.error) {
-    throw new FacebookApiError(
-      body?.error?.message ?? `Facebook request failed (${response.status}).`,
-      body?.error?.code
+    throw toFacebookApiError(
+      body?.error,
+      `Facebook request failed (${response.status}).`
     );
   }
   if (!body) {
@@ -839,7 +873,7 @@ export async function graphPostForm<T>(
     typeof error === "object" &&
     typeof error.message === "string"
   ) {
-    throw new FacebookApiError(error.message, error.code);
+    throw toFacebookApiError(error, error.message);
   }
   if (!response.ok) {
     throw new FacebookApiError(
@@ -1110,10 +1144,9 @@ export async function publishPageReel({
     | GraphErrorBody
     | null;
   if (!upload.ok || uploadBody?.error) {
-    throw new FacebookApiError(
-      uploadBody?.error?.message ??
-        `Facebook rejected the video upload (${upload.status}).`,
-      uploadBody?.error?.code
+    throw toFacebookApiError(
+      uploadBody?.error,
+      `Facebook rejected the video upload (${upload.status}).`
     );
   }
 

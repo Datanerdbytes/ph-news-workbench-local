@@ -3,6 +3,7 @@ import { sql } from '@/lib/db';
 import { getPumpManager } from '@/lib/live/pump';
 import { runnerMode, runnerRequest } from '@/lib/live/runner-config';
 import { withWorkspaceLiveLock } from '@/lib/live/workspace-lock';
+import { resolveLiveStreamToken } from '@/lib/facebook-page-token';
 import { requirePublishingConnection } from '@/lib/publishing/connection';
 import { requireWorkspace, unauthorized } from '@/lib/session';
 import { facebookErrorResponse } from '@/lib/publishing/errors';
@@ -24,12 +25,13 @@ const END_FAILED_MESSAGE =
 
 type StreamRow = {
   id: number;
+  page_id: string | null;
   facebook_video_id: string;
 };
 
 async function findStream(workspaceId: string, id: string) {
   const rows = (await sql`
-    SELECT id, facebook_video_id
+    SELECT id, page_id, facebook_video_id
     FROM live_streams
     WHERE workspace_id = ${workspaceId}
       AND (facebook_video_id = ${id} OR id::text = ${id})
@@ -74,6 +76,21 @@ export async function PATCH(
     return NextResponse.json({ error: 'Live stream not found.' }, { status: 404 });
   }
 
+  const streamToken = await resolveLiveStreamToken(
+    access.workspace.id,
+    stream.page_id,
+    connection.accessToken
+  );
+  if (!streamToken) {
+    return NextResponse.json(
+      {
+        error: 'The stored Page token is unreadable. Reconnect the Page.',
+        code: 'not_connected',
+      },
+      { status: 409 }
+    );
+  }
+
   const body = await request.json().catch(() => null);
   const title = readText(body?.title, 200);
   if (!title) {
@@ -91,7 +108,7 @@ export async function PATCH(
   try {
     const live = await updatePageLiveVideo({
       liveVideoId: stream.facebook_video_id,
-      accessToken: connection.accessToken,
+      accessToken: streamToken,
       title,
       description,
       plannedStartTime: schedule.unix,
@@ -134,6 +151,21 @@ export async function DELETE(
         return NextResponse.json({ error: 'Live stream not found.' }, { status: 404 });
       }
 
+      const streamToken = await resolveLiveStreamToken(
+        access.workspace.id,
+        stream.page_id,
+        connection.accessToken
+      );
+      if (!streamToken) {
+        return NextResponse.json(
+          {
+            error: 'The stored Page token is unreadable. Reconnect the Page.',
+            code: 'not_connected',
+          },
+          { status: 409 }
+        );
+      }
+
       try {
         // The end call must target the live video node id — not a value
         // Graph cannot resolve to a broadcast (the observed failure quoted
@@ -143,7 +175,7 @@ export async function DELETE(
         // safe to POST to, so say so and let the user recreate the stream.
         const endVideoId = await resolveEndVideoId({
           liveVideoId: stream.facebook_video_id,
-          accessToken: connection.accessToken,
+          accessToken: streamToken,
         });
         // If Facebook no longer recognizes the node as a broadcast (the observed
         // failure quoted the stream key, e.g. "Object with ID '...' does not
@@ -158,7 +190,7 @@ export async function DELETE(
         try {
           await endPageLiveVideo({
             liveVideoId: endVideoId,
-            accessToken: connection.accessToken,
+            accessToken: streamToken,
           });
         } catch (error) {
           // The broadcast is already gone from Facebook — the node no longer

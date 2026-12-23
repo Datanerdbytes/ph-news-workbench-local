@@ -20,9 +20,22 @@ export async function facebookErrorResponse(
   let message: string;
   let outCode = code;
   if (error instanceof FacebookApiError) {
-    message = userMessage ?? redactTokens(error.message);
+    // Graph's own user-facing explanation (e.g. a Page that is too new to go
+    // live) replaces the raw message and the reconnect hint — reconnecting
+    // cannot fix an eligibility refusal, and the hint would send the person
+    // down a loop. An explicit userMessage override still wins.
+    const graphUserMessage = error.userMessage
+      ? error.userTitle
+        ? `${error.userTitle}. ${error.userMessage}`
+        : error.userMessage
+      : null;
+    message = userMessage ?? graphUserMessage ?? redactTokens(error.message);
     if (permissionIssue) {
-      message = `${message} Reconnect the Page to refresh its permissions.`;
+      // No reconnect hint when Graph's own explanation is the message —
+      // but a route-chosen override keeps the historical hint behavior.
+      if (!graphUserMessage) {
+        message = `${message} Reconnect the Page to refresh its permissions.`;
+      }
       outCode = 'permission';
     }
   } else if (error instanceof Error && error.message) {

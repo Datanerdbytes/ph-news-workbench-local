@@ -29,9 +29,18 @@ vi.mock('@/components/publishing/publish-page', () => ({
     children?: ReactNode;
   }) => <label htmlFor={htmlFor}>{children}</label>,
   ScheduleField: () => null,
+  PageSelector: () => null,
   defaultScheduleValue: () => '2026-11-15T09:00',
   inputClass: '',
   textareaClass: '',
+}));
+vi.mock('@/components/publishing/page-selection', () => ({
+  useManagedPages: () => ({
+    pages: [],
+    selected: [],
+    selectOne: () => undefined,
+    loading: false,
+  }),
 }));
 
 import { toast } from 'sonner';

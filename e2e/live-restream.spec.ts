@@ -9,13 +9,15 @@ test.afterEach(async () => {
   await clearSeededLiveStreams();
 });
 
-// The four live-restream columns migrate-live-restream.mjs adds (and
-// lib/schema.sql carries for fresh installs). prepare-e2e-db.mjs asserts the
+// The live-restream columns migrate-live-restream.mjs adds (and
+// lib/schema.sql carries for fresh installs), plus page_id from
+// migrate-live-stream-page.mjs. prepare-e2e-db.mjs asserts the
 // same list while provisioning — the suite never runs that script itself
 // (it re-applies every migration and spawns a process per migration file, a
 // nested run inside Playwright), so the provisioning gate below asserts the
 // end state it guarantees instead.
 const LIVE_RESTREAM_COLUMNS = [
+  "page_id",
   "source_url",
   "pump_status",
   "pump_started_at",

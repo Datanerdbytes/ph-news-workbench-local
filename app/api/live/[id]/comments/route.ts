@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { sql } from '@/lib/db';
+import { resolveLiveStreamToken } from '@/lib/facebook-page-token';
 import { requirePublishingConnection } from '@/lib/publishing/connection';
 import { facebookErrorResponse } from '@/lib/publishing/errors';
 import { fetchLiveComments } from '@/lib/publishing/live';
@@ -17,14 +18,29 @@ export async function GET(
   const { id } = await params;
 
   const rows = (await sql`
-    SELECT facebook_video_id
+    SELECT facebook_video_id, page_id
     FROM live_streams
     WHERE workspace_id = ${access.workspace.id}
       AND (facebook_video_id = ${id} OR id::text = ${id})
-  `) as unknown as { facebook_video_id: string }[];
+  `) as unknown as { facebook_video_id: string; page_id: string | null }[];
 
   if (!rows[0]) {
     return NextResponse.json({ error: 'Live stream not found.' }, { status: 404 });
+  }
+
+  const streamToken = await resolveLiveStreamToken(
+    access.workspace.id,
+    rows[0].page_id,
+    connection.accessToken
+  );
+  if (!streamToken) {
+    return NextResponse.json(
+      {
+        error: 'The stored Page token is unreadable. Reconnect the Page.',
+        code: 'not_connected',
+      },
+      { status: 409 }
+    );
   }
 
   const after = new URL(request.url).searchParams.get('after');
@@ -32,7 +48,7 @@ export async function GET(
   try {
     const comments = await fetchLiveComments({
       liveVideoId: rows[0].facebook_video_id,
-      accessToken: connection.accessToken,
+      accessToken: streamToken,
       after,
     });
     return NextResponse.json(comments, {

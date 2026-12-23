@@ -88,6 +88,7 @@ export const REQUIRED_COLUMNS = [
   ["avatar_jobs", "has_alpha"],
   ["avatar_jobs", "cancel_requested"],
   ["download_jobs", "log_lines"],
+  ["live_streams", "page_id"],
   ["live_streams", "source_url"],
   ["live_streams", "source_mode"],
   ["live_streams", "source_audio_url"],
