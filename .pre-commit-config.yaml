@@ -1,0 +1,18 @@
+# Local pre-commit hooks (pre-commit framework) — replaces the paid
+# pre-commit.ci GitHub service. Install once per clone:
+#   pipx install pre-commit   (or: brew install pre-commit)
+# Husky (.husky/pre-commit) invokes `pre-commit run`; a bare
+# `pre-commit install` is refused while core.hooksPath points at .husky/_.
+# The project gates (lint-staged, typecheck, tests) stay in .husky/pre-commit.
+exclude: ^public/ffmpeg/
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=1000"]

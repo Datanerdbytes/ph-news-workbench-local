@@ -1193,4 +1193,3 @@ describe("VideoEditor workspace frame", () => {
     expect(onCaptionFontScaleChange).toHaveBeenCalledWith(0.8);
   });
 });
-
