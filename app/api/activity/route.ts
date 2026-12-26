@@ -206,7 +206,7 @@ export async function GET(request: Request) {
     for (const e of allEvents) {
       const key = e.newsItemId ?? `${e.type}-${e.id}`;
       const existing = storyMap.get(key);
-      
+
       if (!existing) {
         storyMap.set(key, e);
         continue;

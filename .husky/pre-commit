@@ -1,6 +1,15 @@
 # Staged files: eslint --fix (the repo's formatter — no Prettier by design).
 npx lint-staged
 
+# pre-commit framework hooks (.pre-commit-config.yaml) — local CLI replaces
+# the paid pre-commit.ci service. Warn-and-skip when not installed so clones
+# without the CLI still get the gates below.
+if command -v pre-commit >/dev/null 2>&1; then
+  pre-commit run
+else
+  echo "warning: pre-commit CLI not installed (pipx install pre-commit) — skipping framework hooks" >&2
+fi
+
 # The two project gates, matching CI.
 npm run typecheck
 npm run test

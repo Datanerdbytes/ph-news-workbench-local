@@ -151,7 +151,7 @@ Blob calls (verify via storage-driver logging/assertions).
   `LOCAL_STORAGE_PUBLIC_BASE` if that scheme wins) composed with the
   existing neon-local preload so the local Docker Postgres is used
   exactly as today.
-- `scripts/check-local.mjs` preflight: Node ≥22, Docker daemon + 
+- `scripts/check-local.mjs` preflight: Node ≥22, Docker daemon +
   `phnews-pg`/`phnews-wsproxy` up, `ffmpeg`/`ffprobe` on PATH, Chromium
   resolvable (Playwright cache or `CAPTION_CHROME_PATH` or the Chrome
   app), ports free, `DATABASE_URL` reachable. Prints actionable fixes,

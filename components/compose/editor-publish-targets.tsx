@@ -214,18 +214,22 @@ function HeaderIconButton({
       : eligibility.eligible
         ? (eligibleNote ?? undefined)
         : eligibility.reason;
-  const muted = !connection.connected || !eligibility.eligible;
+  const needsAttention = !connection.connected || !eligibility.eligible;
+  const connectedIneligible = connection.connected && !eligibility.eligible;
 
   return (
     <Button
       type="button"
       variant="ghost"
       size="icon-sm"
-      className={cn("size-8", muted && "opacity-50")}
+      className={cn(
+        "relative size-8",
+        needsAttention && "opacity-70 hover:opacity-100",
+      )}
       aria-label={label}
       title={title}
       aria-disabled={
-        connection.connected && !eligibility.eligible ? true : undefined
+        connectedIneligible ? true : undefined
       }
       disabled={
         disabled ||
@@ -243,6 +247,12 @@ function HeaderIconButton({
       ) : (
         <PlatformMark platform={platform} className="size-4" />
       )}
+      {connectedIneligible && !busy ? (
+        <span
+          aria-hidden="true"
+          className="absolute right-1 top-1 size-1.5 rounded-full bg-warning ring-1 ring-background"
+        />
+      ) : null}
     </Button>
   );
 }

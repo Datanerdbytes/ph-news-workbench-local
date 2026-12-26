@@ -64,6 +64,27 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
+
+  --color-track-aroll-bg: var(--track-aroll-bg);
+  --color-track-aroll-border: var(--track-aroll-border);
+  --color-track-aroll-accent: var(--track-aroll-accent);
+  --color-track-aroll-fg: var(--track-aroll-fg);
+  --color-track-broll-bg: var(--track-broll-bg);
+  --color-track-broll-border: var(--track-broll-border);
+  --color-track-broll-accent: var(--track-broll-accent);
+  --color-track-broll-fg: var(--track-broll-fg);
+  --color-track-image-bg: var(--track-image-bg);
+  --color-track-image-border: var(--track-image-border);
+  --color-track-image-accent: var(--track-image-accent);
+  --color-track-image-fg: var(--track-image-fg);
+  --color-track-text-bg: var(--track-text-bg);
+  --color-track-text-border: var(--track-text-border);
+  --color-track-text-accent: var(--track-text-accent);
+  --color-track-text-fg: var(--track-text-fg);
+  --color-track-avatar-bg: var(--track-avatar-bg);
+  --color-track-avatar-border: var(--track-avatar-border);
+  --color-track-avatar-accent: var(--track-avatar-accent);
+  --color-track-avatar-fg: var(--track-avatar-fg);
 }
 
 :root {
@@ -123,6 +144,33 @@
   --chart-3: #39424f;
   --chart-4: #9aa1ab;
   --chart-5: #98a1ae;
+
+  --track-aroll-bg: color-mix(in oklab, var(--brand) 16%, var(--background));
+  --track-aroll-border: color-mix(in oklab, var(--brand) 42%, var(--border));
+  --track-aroll-accent: var(--brand);
+  --track-aroll-fg: var(--foreground);
+
+  --track-broll-bg: color-mix(in oklab, var(--success) 13%, var(--background));
+  --track-broll-border: color-mix(in oklab, var(--success) 42%, var(--border));
+  --track-broll-accent: var(--success);
+  --track-broll-fg: color-mix(in oklab, var(--success) 55%, var(--foreground));
+
+  --track-image-bg: color-mix(in oklab, var(--info) 13%, var(--background));
+  --track-image-border: color-mix(in oklab, var(--info) 42%, var(--border));
+  --track-image-accent: var(--info);
+  --track-image-fg: color-mix(in oklab, var(--info) 55%, var(--foreground));
+
+  --track-text-bg: color-mix(in oklab, var(--warning) 13%, var(--background));
+  --track-text-border: color-mix(in oklab, var(--warning) 42%, var(--border));
+  --track-text-accent: var(--warning);
+  --track-text-fg: color-mix(in oklab, var(--warning) 55%, var(--foreground));
+
+  --track-avatar-bg: color-mix(in oklab, var(--brand-accent) 13%, var(--background));
+  --track-avatar-border: color-mix(in oklab, var(--brand-accent) 42%, var(--border));
+  --track-avatar-accent: var(--brand-accent);
+  --track-avatar-fg: color-mix(in oklab, var(--brand-accent) 55%, var(--foreground));
+
+  --editor-stage: #14171d;
 
   --radius: 0.625rem;
 
@@ -352,6 +400,19 @@ html[data-theme="forest-amber"] {
     box-shadow:
       0 1px 2px rgba(16, 24, 40, 0.05),
       0 2px 6px -2px rgba(16, 24, 40, 0.08);
+  }
+
+  /* Subtle dark checkerboard for the editor stage when a transparent
+     avatar is in use, so letterbox/alpha areas read as transparent. */
+  .editor-stage-checker {
+    background-color: #14171d;
+    background-image: conic-gradient(
+      #1d2129 25%,
+      #14171d 0 50%,
+      #1d2129 0 75%,
+      #14171d 0
+    );
+    background-size: 24px 24px;
   }
 
   .page-title {

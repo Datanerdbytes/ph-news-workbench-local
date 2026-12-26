@@ -290,7 +290,7 @@ export default function ReelsPage() {
       setNarrationOriginalVolume,
     ],
   );
-  
+
   /**
    * Check if restoration should be offered (not during download handoff)
    */
@@ -299,7 +299,7 @@ export default function ReelsPage() {
     const jobId = parseVideoParam(window.location.search);
     return !jobId;
   }, []);
-  
+
   // Auto-save hook
   const reelsDraft = useReelsDraft({
     sourceMode,
@@ -328,7 +328,7 @@ export default function ReelsPage() {
     onRestore: handleDraftRestore,
     canRestore: canRestoreDraft,
   });
-  
+
   function publishButtonLabel(): string {
     if (!busy) return scheduleOn ? 'Schedule reel' : 'Publish reel';
     if (publishPhase === 'download')

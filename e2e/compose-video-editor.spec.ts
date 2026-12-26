@@ -155,10 +155,12 @@ test("avatar keeps its proportions, moves, resizes, stacks, and exports", async 
   expect((await avatar.boundingBox())?.width).toBeGreaterThan(portrait.width);
   const resizedPortrait = await avatar.boundingBox();
   if (!resizedPortrait) throw new Error("Resized avatar has no bounds");
+  await page.getByRole("button", { name: "Media", exact: true }).click();
   await page.getByRole("button", { name: "Add B-roll" }).click();
   await page.getByLabel("Choose B-roll video").setInputFiles({
     name: "b-roll.mp4", mimeType: "video/mp4", buffer: CLIP_BYTES,
   });
+  await page.getByRole("button", { name: "Clip", exact: true }).click();
   await page.getByRole("button", { name: "Stack avatar over B-roll" }).click();
   const stacked = await avatar.boundingBox();
   const bRoll = await page.locator('[data-video-layer="B-roll"]').boundingBox();
@@ -226,6 +228,7 @@ test("compose opens the full-screen editor with aspect presets and tracks", asyn
   expect((await aRollLayer.boundingBox())?.x).toBeCloseTo(beforeMove?.x ?? 0, 0);
 
   // Add a real B-roll fixture and resize it using its accessible handle.
+  await page.getByRole("button", { name: "Media", exact: true }).click();
   await page.getByRole("button", { name: "Add B-roll" }).click();
   await page.getByLabel("Choose B-roll video").setInputFiles({
     name: "b-roll.mp4",
@@ -262,12 +265,11 @@ test("compose opens the full-screen editor with aspect presets and tracks", asyn
   expect(downloaded.suggestedFilename()).toMatch(/\.(mp4|webm)$/);
   await expect(page.getByText("Unknown animation preset.")).toHaveCount(0);
 
-  // Timeline tracks render (the sidebar headings duplicate the lane labels,
-  // so scope to the timeline lane).
-  const lane = page.getByTestId("timeline-lane");
-  await expect(lane.getByText("A-roll", { exact: true })).toBeVisible();
-  await expect(lane.getByText("B-roll", { exact: true })).toBeVisible();
-  await expect(lane.getByText("Text", { exact: true })).toBeVisible();
+  // Timeline tracks render (the fixed left header column holds the lane labels).
+  const timeline = page.getByTestId("video-timeline");
+  await expect(timeline.getByText("A-roll", { exact: true })).toBeVisible();
+  await expect(timeline.getByText("B-roll", { exact: true })).toBeVisible();
+  await expect(timeline.getByText("Text", { exact: true })).toBeVisible();
 
   // Back to Compose returns to the workflow.
   await page.getByRole("button", { name: "Back to Compose" }).click();

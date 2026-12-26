@@ -8,6 +8,7 @@ import {
 } from "react";
 import { ArrowLeft, Redo2, Undo2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import {
   focusFirstIn,
   trapTabFocus,
@@ -80,6 +81,7 @@ import {
 } from "../editor-publish-targets";
 import {
   VideoTimeline,
+  formatTimecode,
   type TimelineHandle,
   type TrackSelection,
 } from "./video-timeline";
@@ -139,13 +141,6 @@ export type VideoEditorProps = {
   onPublishFacebook?: () => void;
 };
 
-function formatClock(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
-  const m = Math.floor(seconds / 60);
-  const s = Math.round(seconds - m * 60);
-  return `${m}:${String(s).padStart(2, "0")}`;
-}
-
 /**
  * True when the keystroke landed in a field where the browser's native text
  * undo should win — hijacking Ctrl/Cmd+Z inside a textarea would undo a whole
@@ -155,6 +150,16 @@ function isTextEntryTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
   return tag === "INPUT" || tag === "TEXTAREA" || target.isContentEditable;
+}
+
+/**
+ * Playback/split shortcuts must not hijack text entry or a native <select>
+ * (Space opens it). Buttons/links are deliberately NOT guarded: after
+ * clicking e.g. Split, Space should play/pause, not re-trigger the button.
+ */
+function isInteractiveShortcutTarget(target: EventTarget | null): boolean {
+  if (isTextEntryTarget(target)) return true;
+  return target instanceof HTMLElement && target.tagName === "SELECT";
 }
 
 export default function VideoEditor({
@@ -201,6 +206,12 @@ export default function VideoEditor({
   const avatarFileVideosRef = useRef(new Map<string, HTMLVideoElement>());
   const [selected, setSelected] = useState<TrackSelection | null>(null);
   const [selectedVideoLayer, setSelectedVideoLayer] = useState<"aRoll" | "avatar" | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<"clip" | "media" | "text">("clip");
+  useEffect(() => {
+    if (selected?.kind === "bRoll" || selected?.kind === "image") setInspectorTab("media");
+    else if (selected?.kind === "text") setInspectorTab("text");
+    else if (selected?.kind === "aRoll" || selectedVideoLayer) setInspectorTab("clip");
+  }, [selected, selectedVideoLayer]);
   const [placementGesture, setPlacementGesture] = useState<string | null>(null);
   const placementGestureRef = useRef<string | null>(null);
   const [localAvatarAspect, setLocalAvatarAspect] = useState<number | null>(null);
@@ -496,6 +507,7 @@ export default function VideoEditor({
   }
 
   function updateTextPosition(id: string, x: number, y: number) {
+    setSelected({ kind: "text", id });
     const next: EditorTimeline = {
       ...timeline,
       texts: timeline.texts.map((text) =>
@@ -553,6 +565,33 @@ export default function VideoEditor({
     return true;
   }
 
+  /** Space = play/pause, S (or Ctrl/Cmd+B) = split at playhead. */
+  function handlePlaybackShortcut(event: KeyboardEvent): boolean {
+    if (editingDisabled) return false;
+    if (event.altKey || event.metaKey || event.ctrlKey) {
+      // Ctrl/Cmd+B is the split alias; other chords fall through.
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "b") {
+        if (isInteractiveShortcutTarget(event.target)) return false;
+        event.preventDefault();
+        timelineHandleRef.current?.splitAtPlayhead();
+        return true;
+      }
+      return false;
+    }
+    if (isInteractiveShortcutTarget(event.target)) return false;
+    if (event.key === " ") {
+      event.preventDefault();
+      timelineHandleRef.current?.togglePlayback();
+      return true;
+    }
+    if (event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      timelineHandleRef.current?.splitAtPlayhead();
+      return true;
+    }
+    return false;
+  }
+
   const activeImages = activeImagesAt(timeline.images ?? [], timelineTime);
 
   if (!open) return null;
@@ -567,11 +606,19 @@ export default function VideoEditor({
     aRollDuration > 0 &&
     outerTrimEnd >= aRollDuration
       ? "Full clip"
-      : `${formatClock(outerTrimStart)} – ${formatClock(outerTrimEnd)}${
+      : `${formatTimecode(outerTrimStart)} – ${formatTimecode(outerTrimEnd)}${
           editorSegments.length > 1
             ? ` · ${editorSegments.length} segments`
             : ""
         }`;
+
+  const timelineSelected: TrackSelection | null =
+    selected ??
+    (selectedVideoLayer === "aRoll"
+      ? { kind: "aRoll", which: "start" }
+      : selectedVideoLayer === "avatar" && resolvedAvatarClips[0]
+        ? { kind: "avatar", id: resolvedAvatarClips[0].id }
+        : null);
 
   return (
     <div className="fixed inset-0 z-[80] flex bg-background">
@@ -582,12 +629,13 @@ export default function VideoEditor({
         aria-label="Video editor"
         onKeyDown={(event) => {
           if (handleHistoryShortcut(event.nativeEvent)) return;
+          if (handlePlaybackShortcut(event.nativeEvent)) return;
           if (panelRef.current) trapTabFocus(panelRef.current, event.nativeEvent);
         }}
         className="flex h-full w-full flex-col overflow-hidden bg-card"
         data-testid="video-editor-panel"
       >
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-2">
+        <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border px-4 py-2">
           <div className="flex min-w-0 items-center gap-2">
             <Button
               type="button"
@@ -600,48 +648,64 @@ export default function VideoEditor({
               <ArrowLeft aria-hidden="true" />
               Back to Compose
             </Button>
-            <h2 className="truncate text-sm font-semibold">Video editor</h2>
+            <span aria-hidden="true" className="h-5 w-px shrink-0 bg-border" />
+            <div className="min-w-0">
+              <h2 className="font-display truncate text-base font-semibold leading-tight tracking-tight">
+                {publishStoryTitle ?? "Video editor"}
+              </h2>
+              <p className="truncate text-[11px] tabular-nums text-muted-foreground">
+                {publishStoryTitle
+                  ? `${framePreset.label} · ${framePreset.width} × ${framePreset.height}`
+                  : "Trim, captions, layers and frame"}
+              </p>
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <div
               role="group"
               aria-label="Aspect ratio"
-              className="flex items-center gap-0.5 rounded-lg border border-border p-0.5"
+              className="flex items-center gap-0.5 rounded-lg bg-muted p-0.5"
             >
               {ASPECT_RATIO_PRESETS.map((preset) => {
-                const selected = frame.presetId === preset.id;
+                const isSelected = frame.presetId === preset.id;
                 return (
                   <Button
                     key={preset.id}
                     type="button"
                     size="sm"
-                    variant={selected ? "secondary" : "ghost"}
-                    aria-pressed={selected}
+                    variant="ghost"
+                    aria-pressed={isSelected}
                     aria-label={preset.id}
                     title={`${preset.label} · ${preset.width} × ${preset.height}`}
                     onClick={() => selectAspect(preset.id)}
                     disabled={editingDisabled}
+                    className={cn(
+                      "font-mono text-[11px] tabular-nums",
+                      isSelected &&
+                        "border border-border/60 bg-background text-foreground shadow-xs hover:bg-background",
+                    )}
                   >
                     {preset.id}
                   </Button>
                 );
               })}
             </div>
+            <span aria-hidden="true" className="h-5 w-px shrink-0 bg-border" />
             <div
               role="group"
               aria-label="Frame fit"
-              className="flex items-center gap-0.5 rounded-lg border border-border p-0.5"
+              className="flex items-center gap-0.5 rounded-lg bg-muted p-0.5"
             >
               {(["fit", "fill"] as const).map((fit) => {
-                const selected = frame.fit === fit;
+                const isSelected = frame.fit === fit;
                 const label = fit === "fit" ? "Fit" : "Fill";
                 return (
                   <Button
                     key={fit}
                     type="button"
                     size="sm"
-                    variant={selected ? "secondary" : "ghost"}
-                    aria-pressed={selected}
+                    variant="ghost"
+                    aria-pressed={isSelected}
                     aria-label={label}
                     title={
                       fit === "fit"
@@ -650,12 +714,42 @@ export default function VideoEditor({
                     }
                     onClick={() => selectFit(fit)}
                     disabled={editingDisabled}
+                    className={cn(
+                      isSelected &&
+                        "border border-border/60 bg-background text-foreground shadow-xs hover:bg-background",
+                    )}
                   >
                     {label}
                   </Button>
                 );
               })}
             </div>
+            <span aria-hidden="true" className="h-5 w-px shrink-0 bg-border" />
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => stepHistory("undo")}
+                disabled={editingDisabled || !canUndo(history)}
+                title="Undo (Ctrl/Cmd+Z)"
+              >
+                <Undo2 aria-hidden="true" />
+                Undo
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => stepHistory("redo")}
+                disabled={editingDisabled || !canRedo(history)}
+                title="Redo (Ctrl/Cmd+Shift+Z)"
+              >
+                <Redo2 aria-hidden="true" />
+                Redo
+              </Button>
+            </div>
+            <span aria-hidden="true" className="h-5 w-px shrink-0 bg-border" />
             {publishDraft !== undefined &&
             youtubeConnection &&
             instagramConnection &&
@@ -680,45 +774,26 @@ export default function VideoEditor({
                 onPublishInstagram={onPublishInstagram ?? (() => {})}
               />
             ) : null}
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => stepHistory("undo")}
-              disabled={editingDisabled || !canUndo(history)}
-            >
-              <Undo2 aria-hidden="true" />
-              Undo
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => stepHistory("redo")}
-              disabled={editingDisabled || !canRedo(history)}
-            >
-              <Redo2 aria-hidden="true" />
-              Redo
-            </Button>
             {onExport ? (
               <>
+                <span aria-hidden="true" className="h-5 w-px shrink-0 bg-border" />
                 {exportError ? (
-                  <p role="alert" className="max-w-48 text-xs text-destructive">
+                  <p role="alert" className="max-w-48 text-[11px] leading-tight text-destructive">
                     {exportError}
                   </p>
                 ) : null}
                 <Button
                   type="button"
                   size="sm"
-                  variant="outline"
+                  variant="default"
                   onClick={onExport}
                   disabled={disabled || exportProgress !== null}
                 >
                   {exportProgress !== null ? (
-                    <span data-testid="export-progress">{Math.round(exportProgress * 100)}%</span>
+                    <span data-testid="export-progress" className="font-mono tabular-nums">{Math.round(exportProgress * 100)}%</span>
                   ) : null}
                   {exportProgress !== null && exportElapsedSec !== undefined ? (
-                    <span data-testid="export-elapsed" className="text-muted-foreground">
+                    <span data-testid="export-elapsed" className="font-mono text-[11px] tabular-nums opacity-80">
                       {formatExportElapsed(exportElapsedSec)}
                     </span>
                   ) : null}
@@ -726,9 +801,6 @@ export default function VideoEditor({
                 </Button>
               </>
             ) : null}
-            <Button type="button" size="sm" onClick={onClose} disabled={editingDisabled}>
-              Done
-            </Button>
           </div>
         </header>
 
@@ -736,10 +808,13 @@ export default function VideoEditor({
           <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
             <div
               ref={previewAreaRef}
-              className="flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-lg border border-border bg-black/40"
+              className={cn(
+                "flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-lg p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] ring-1 ring-black/20",
+                avatarUrl && avatarTransparent ? "editor-stage-checker" : "bg-[var(--editor-stage)]",
+              )}
             >
               <div
-                className="relative overflow-hidden rounded-md bg-black"
+                className="relative overflow-hidden rounded-md bg-black shadow-[0_18px_50px_-12px_rgba(0,0,0,0.65)] ring-1 ring-white/10"
                 style={{
                   aspectRatio: String(frameRatio),
                   width: frameBox.width > 0 ? frameBox.width : undefined,
@@ -914,6 +989,11 @@ export default function VideoEditor({
                         texts={timeline.texts}
                         time={timelineTime}
                         disabled={editingDisabled}
+                        selectedId={selected?.kind === "text" ? selected.id : null}
+                        onSelect={(id) => {
+                          setSelected({ kind: "text", id });
+                          setSelectedVideoLayer(null);
+                        }}
                         onPositionChange={updateTextPosition}
                       />
                     </Fragment>
@@ -1004,31 +1084,56 @@ export default function VideoEditor({
                 )}
               </div>
             </div>
-            <div className="flex items-center justify-between gap-2 text-xs tabular-nums text-muted-foreground">
-              <span>
-                {formatClock(timelineTime)} / {formatClock(extent)}
+            <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span className="font-mono tabular-nums" data-testid="preview-clock">
+                {formatTimecode(timelineTime)} / {formatTimecode(extent)}
                 {activeBRoll ? " · B-roll active" : ""}
               </span>
-              <span>
-                {framePreset.label} {framePreset.width} × {framePreset.height}
+              <span className="font-mono tabular-nums">
+                {framePreset.label} · {framePreset.width} × {framePreset.height}
               </span>
             </div>
           </div>
 
           <aside
             aria-label="Track controls"
-            className="w-full shrink-0 space-y-5 overflow-y-auto border-t border-border p-4 lg:w-80 lg:border-l lg:border-t-0"
+            className="max-h-[38vh] w-full shrink-0 overflow-y-auto border-t border-border bg-surface-2/40 p-4 lg:max-h-none lg:w-80 lg:border-l lg:border-t-0"
           >
-            <section aria-label="Trim info" className="space-y-1">
-              <h3 className="text-sm font-semibold">A-roll trim</h3>
-              <p className="text-xs text-muted-foreground">{trimLabel}</p>
-              <p className="text-xs leading-5 text-muted-foreground">
-                Drag the handles on the A-roll track to trim. Select a video layer to move or resize it.
-                {avatarUrl
-                  ? " Avatar clips drag, trim, and split like B-roll — gaps hide the avatar."
-                  : ""}
+            <div role="group" aria-label="Inspector" className="mb-4 flex items-center gap-0.5 rounded-lg bg-muted p-0.5">
+              {([
+                { id: "clip", label: "Clip" },
+                { id: "media", label: "Media" },
+                { id: "text", label: "Text" },
+              ] as const).map((tab) => {
+                const active = inspectorTab === tab.id;
+                return (
+                  <Button
+                    key={tab.id}
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    aria-pressed={active}
+                    disabled={editingDisabled}
+                    onClick={() => setInspectorTab(tab.id)}
+                    className={cn(
+                      "flex-1",
+                      active && "border border-border/60 bg-background text-foreground shadow-xs hover:bg-background",
+                    )}
+                  >
+                    {tab.label}
+                  </Button>
+                );
+              })}
+            </div>
+            <div className={inspectorTab === "clip" ? "space-y-5" : "hidden"}>
+            <section aria-label="Trim info" className="space-y-1.5">
+              <h3 className="text-sm font-semibold">A-roll</h3>
+              <p className="font-mono text-[11px] tabular-nums text-muted-foreground">{trimLabel}</p>
+              <p className="text-[11px] leading-5 text-muted-foreground">
+                Drag track handles to trim; select a layer on the preview to move or resize it.
+                {avatarUrl ? " Avatar gaps hide the avatar." : ""}
               </p>
-              <label className="flex min-h-11 cursor-pointer items-center justify-between gap-3 text-xs font-medium">
+              <label className="flex min-h-9 cursor-pointer items-center justify-between gap-3 text-xs font-medium">
                 <span>Mute A-roll audio</span>
                 <input
                   type="checkbox"
@@ -1044,13 +1149,13 @@ export default function VideoEditor({
                       },
                     })
                   }
-                  className="size-4 accent-primary"
+                  className="size-4 accent-brand"
                 />
               </label>
               <Button
                 type="button"
-                size="sm"
-                variant="outline"
+                size="xs"
+                variant="ghost"
                 disabled={editingDisabled || timeline.aRoll.width === undefined}
                 onClick={() => handleTimelineChange({
                   ...timeline,
@@ -1061,58 +1166,68 @@ export default function VideoEditor({
               </Button>
             </section>
             {canStack ? (
-              <section aria-label="Vertical layout" className="space-y-2">
-                <h3 className="text-sm font-semibold">Vertical layout</h3>
+              <section aria-label="Vertical layout" className="space-y-2 pt-4">
+                <h3 className="border-t border-border pt-4 text-sm font-semibold">Vertical layout</h3>
                 <Button type="button" size="sm" variant="outline" disabled={editingDisabled} onClick={applyVerticalStack}>
                   Stack avatar over B-roll
                 </Button>
-                <p className="text-xs leading-5 text-muted-foreground">
-                  Fits the avatar and selected B-roll into the top and bottom halves without stretching.
+                <p className="text-[11px] leading-5 text-muted-foreground">
+                  Fits avatar and selected B-roll into top and bottom halves.
                 </p>
               </section>
             ) : null}
             {captionCues?.length && onCaptionFontScaleChange ? (
-              <section aria-label="Subtitle controls" className="space-y-2">
-                <h3 className="text-sm font-semibold">Subtitles</h3>
+              <section aria-label="Subtitle controls" className="space-y-2 pt-4">
+                <h3 className="border-t border-border pt-4 text-sm font-semibold">Subtitles</h3>
                 <SubtitleSizeSlider
                   fontScale={captionFontScale}
                   onFontScaleChange={onCaptionFontScaleChange}
                   disabled={editingDisabled}
-                  className="h-2 w-full cursor-pointer accent-primary disabled:opacity-60"
+                  className="h-2 w-full cursor-pointer accent-brand disabled:opacity-60"
                 />
               </section>
             ) : null}
-            <BRollTrackControls
-              timeline={timeline}
-              onChange={handleTimelineChange}
-              aRollDuration={aRollDuration}
-              selectedClipId={selected?.kind === "bRoll" ? selected.id : null}
-              onSelectClip={(id) => setSelected({ kind: "bRoll", id })}
-              disabled={editingDisabled}
-              handleRef={timelineHandleRef}
-            />
-            <ImageTrackControls
-              timeline={timeline}
-              onChange={handleTimelineChange}
-              aRollDuration={aRollDuration}
-              selectedClipId={selected?.kind === "image" ? selected.id : null}
-              onSelectClip={(id) => setSelected({ kind: "image", id })}
-              disabled={editingDisabled}
-              handleRef={timelineHandleRef}
-            />
-            <TextOverlayControls
-              timeline={timeline}
-              onChange={handleTimelineChange}
-              aRollDuration={aRollDuration}
-              selectedTextId={selected?.kind === "text" ? selected.id : null}
-              onSelectText={(id) => setSelected(id ? { kind: "text", id } : null)}
-              disabled={editingDisabled}
-              handleRef={timelineHandleRef}
-            />
+            </div>
+            <div className={inspectorTab === "media" ? undefined : "hidden"}>
+            <div className="border-t border-border">
+              <BRollTrackControls
+                timeline={timeline}
+                onChange={handleTimelineChange}
+                aRollDuration={aRollDuration}
+                selectedClipId={selected?.kind === "bRoll" ? selected.id : null}
+                onSelectClip={(id) => setSelected({ kind: "bRoll", id })}
+                disabled={editingDisabled}
+                handleRef={timelineHandleRef}
+              />
+            </div>
+            <div className="border-t border-border">
+              <ImageTrackControls
+                timeline={timeline}
+                onChange={handleTimelineChange}
+                aRollDuration={aRollDuration}
+                selectedClipId={selected?.kind === "image" ? selected.id : null}
+                onSelectClip={(id) => setSelected({ kind: "image", id })}
+                disabled={editingDisabled}
+                handleRef={timelineHandleRef}
+              />
+            </div>
+            </div>
+            <div className={cn("border-t border-border", inspectorTab !== "text" && "hidden")}>
+              <TextOverlayControls
+                timeline={timeline}
+                onChange={handleTimelineChange}
+                aRollDuration={aRollDuration}
+                maxDuration={extent}
+                selectedTextId={selected?.kind === "text" ? selected.id : null}
+                onSelectText={(id) => setSelected(id ? { kind: "text", id } : null)}
+                disabled={editingDisabled}
+                handleRef={timelineHandleRef}
+              />
+            </div>
           </aside>
         </div>
 
-        <div className="border-t border-border p-4">
+        <div className="shrink-0 border-t border-border bg-surface-2/40 p-3 sm:p-4">
           <VideoTimeline
             aRollUrl={aRollUrl}
             aRollDuration={aRollDuration}
@@ -1122,7 +1237,15 @@ export default function VideoEditor({
             handleRef={timelineHandleRef}
             avatarUrl={avatarUrl}
             avatarDuration={avatarSourceDuration}
+            selected={timelineSelected}
+            onSelect={(sel) => {
+              setSelected(sel);
+              setSelectedVideoLayer(null);
+            }}
           />
+          <p className="mt-2 text-[11px] text-muted-foreground">
+            Space plays or pauses · S splits at the playhead · Drag clips to move, edges to trim.
+          </p>
         </div>
       </div>
     </div>
