@@ -324,7 +324,7 @@ function ComposeWorkspace() {
   const [videoFrame, setVideoFrame] = useState<VideoFrame>(DEFAULT_FRAME);
   useEffect(() => {
     setVideoFrame(loadStoredFrame(window.localStorage));
-     
+
   }, []);
   const handleVideoFrameChange = useCallback((next: VideoFrame) => {
     setVideoFrame(next);
@@ -1375,7 +1375,7 @@ function ComposeWorkspace() {
         }
       }
     }
-     
+
   }, []);
 
   // Autosave the script text per story (debounced) so a refresh does not
