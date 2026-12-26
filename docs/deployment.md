@@ -1,10 +1,12 @@
 # Deployment pipeline
 
-Production is served by **Vercel** (Git integration: every push to `main`
-auto-deploys). GitHub Actions runs CI on every pull request and, on merge
-to `main`, applies database migrations and verifies the production schema.
-Nothing deploys from a pull request, and nothing deploys unless the CI run
-on `main` is green.
+> The app now runs **locally** (Docker Postgres; see
+> `docs/local-full-local-plan.md`) and is no longer deployed from `main`.
+> The production pipeline below is manual-dispatch only — it previously
+> ran on every merge and kept failing at the migrate step with Neon
+> HTTP 402 (production quota exhausted). Re-run it from the Actions tab
+> if/when a production database is provisioned again. Pull requests run
+> CI (`ci.yml`) as before.
 
 > Render was retired when serving moved to Vercel. The Render web service
 > (`ph-news-workbench`) has been suspended via the Render API; delete it in
@@ -18,7 +20,7 @@ feature branch
    ▼
 CI (ci.yml)  +  CodeRabbit review  ──►  human approval  ──►  merge
                                                                      │
-                              main push                                │
+                              manual dispatch only                       │
                                    ▼                                   │
                     CI again (deploy.yml → ci.yml)                     │
                                    ▼                                   ▼
@@ -29,11 +31,11 @@ CI (ci.yml)  +  CodeRabbit review  ──►  human approval  ──►  merge
 | --- | --- | --- | --- |
 | Pull request | `ci.yml` | `static`, `test`, `docker`, `e2e` | Lint, types, unit tests, image build + Trivy scan, Playwright against the image |
 | Pull request | CodeRabbit | — | AI review, informational only — it never approves or blocks; the required CI checks and a human approval gate the merge |
-| Merge to `main` | `deploy.yml` | `resolve` | Picks the one commit the whole pipeline works on |
-| Merge to `main` | `deploy.yml` | `ci` | The same CI, run as a reusable workflow |
-| Merge to `main` | `deploy.yml` | `migrate` | Runs pending `migrate-*.mjs` against the production database, each exactly once (tracked in `schema_migrations`) |
-| Merge to `main` | `deploy.yml` | `verify` | Verifies the production schema (tables + columns) against `scripts/verify-production-schema.mjs` |
-| Merge to `main` | Vercel Git | production deployment | Builds and serves the Next.js app; preview deployments per pull request |
+| Manual dispatch (`main`) | `deploy.yml` | `resolve` | Picks the one commit the whole pipeline works on |
+| Manual dispatch (`main`) | `deploy.yml` | `ci` | The same CI, run as a reusable workflow |
+| Manual dispatch (`main`) | `deploy.yml` | `migrate` | Runs pending `migrate-*.mjs` against the production database, each exactly once (tracked in `schema_migrations`) |
+| Manual dispatch (`main`) | `deploy.yml` | `verify` | Verifies the production schema (tables + columns) against `scripts/verify-production-schema.mjs` |
+| Merge to `main` | Vercel Git | production deployment | Retired with the local-only setup — disconnect the Vercel Git integration to stop auto-deploys |
 
 The `migrate` and `verify` jobs gate on the merged CI being green
 (`needs: [resolve, ci]` / `[resolve, ci, migrate]`), so a red CI run stops

@@ -1,11 +1,17 @@
 name: Deploy
 
-# Production pipeline after the Render retirement: a merge into main runs
-# the same CI the pull request ran, applies pending database migrations,
-# and verifies the production schema. Serving is handled by the Vercel
-# Git integration (the connected repo auto-deploys on push to main), so
-# this workflow no longer deploys anything itself — it gates the schema
-# the Vercel deployment will serve against.
+# Production pipeline — RETIRED from automatic runs.
+#
+# The app now runs locally (Docker Postgres via scripts/neon-local.mjs, see
+# docs/local-full-local-plan.md); nothing deploys on merge to main anymore.
+# The old push-triggered pipeline kept failing at the migrate job with Neon
+# HTTP 402 (production project quota exhausted) even though production is
+# no longer served. This workflow is now manual-dispatch only: run it from
+# the Actions tab (from main) if/when a production database is provisioned
+# again. It runs CI, applies pending migrations, and verifies the schema.
+#
+# Serving was previously handled by the Vercel Git integration (auto-deploy
+# on push to main) — disconnect it if Vercel deploys should also stop.
 #
 # Vercel's build and the migrate job below start at roughly the same time
 # on push. Migrations are additive and idempotent (`ADD COLUMN IF NOT
@@ -15,8 +21,6 @@ name: Deploy
 #
 # Pull requests never reach this file — they run `.github/workflows/ci.yml`.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       commit:
