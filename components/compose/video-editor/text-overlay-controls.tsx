@@ -1,7 +1,8 @@
 "use client";
 
-import { Plus, Trash2, Type, ArrowUp, ArrowDown, AlignLeft, AlignCenter, AlignRight } from "lucide-react";
+import { Plus, Trash2, Type, ArrowUp, ArrowDown, AlignLeft, AlignCenter, AlignRight, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { timelineDuration, type EditorTimeline, type TextOverlay } from "@/lib/videos/edits";
 import type { TimelineHandle } from "./video-timeline";
 
@@ -19,6 +20,7 @@ export function TextOverlayControls({
   timeline,
   onChange,
   aRollDuration,
+  maxDuration,
   selectedTextId,
   onSelectText,
   disabled,
@@ -27,12 +29,15 @@ export function TextOverlayControls({
   timeline: EditorTimeline;
   onChange: (next: EditorTimeline, selected?: { kind: "text"; id: string }) => void;
   aRollDuration: number;
+  /** Upper bound for End (seconds); falls back to aRollDuration when omitted. */
+  maxDuration?: number;
   selectedTextId: string | null;
   onSelectText: (id: string | null) => void;
   disabled: boolean;
   handleRef: React.RefObject<TimelineHandle | null>;
 }) {
   const selected = timeline.texts.find((text) => text.id === selectedTextId) ?? null;
+  const endBound = Math.max(aRollDuration, maxDuration ?? aRollDuration);
 
   function update(id: string, patch: Partial<TextOverlay>) {
     onChange(
@@ -82,10 +87,10 @@ export function TextOverlayControls({
   }
 
   return (
-    <section aria-label="Text overlay controls" className="space-y-3">
+    <section aria-label="Text overlay controls" className="space-y-3 pt-4">
       <div className="flex items-center justify-between gap-2">
         <h3 className="flex items-center gap-2 text-sm font-semibold">
-          <Type className="h-4 w-4 text-primary" aria-hidden="true" />
+          <Type className="size-4 text-track-text-accent" aria-hidden="true" />
           Text overlays
         </h3>
         <Button type="button" variant="outline" size="sm" onClick={addText} disabled={disabled}>
@@ -93,34 +98,53 @@ export function TextOverlayControls({
           Add text
         </Button>
       </div>
-      <p className="text-xs leading-5 text-muted-foreground">
-        Add a caption, then drag it on the preview to position it.
-      </p>
 
       {timeline.texts.length > 0 ? (
         <div className="flex flex-wrap gap-1.5" aria-label="Text overlay list">
-          {timeline.texts.map((text) => (
-            <Button
-              key={text.id}
-              type="button"
-              size="sm"
-              variant={text.id === selectedTextId ? "secondary" : "outline"}
-              aria-pressed={text.id === selectedTextId}
-              onClick={() => onSelectText(text.id)}
-              className="max-w-full"
-            >
-              <span className="truncate">{text.text || "Text"}</span>
-            </Button>
-          ))}
+          {timeline.texts.map((text) => {
+            const active = text.id === selectedTextId;
+            return (
+              <Button
+                key={text.id}
+                type="button"
+                size="sm"
+                variant="outline"
+                aria-pressed={active}
+                onClick={() => onSelectText(text.id)}
+                className={cn(
+                  "max-w-full",
+                  active && "border-brand bg-brand/10 text-foreground hover:bg-brand/15",
+                )}
+              >
+                <span className="truncate">{text.text || "Text"}</span>
+              </Button>
+            );
+          })}
         </div>
       ) : null}
 
       {!selected ? (
-        <p className="rounded-md border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
-          Select a text overlay to edit its content and timing.
+        <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-xs leading-5 text-muted-foreground">
+          {timeline.texts.length === 0
+            ? "Add a caption or lower third at the playhead, then drag it on the preview."
+            : "Select a text overlay above to edit its content and timing."}
         </p>
       ) : (
-        <div className="space-y-3 rounded-lg border border-border p-3">
+        <div className="space-y-3 rounded-lg border border-border bg-background p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-muted-foreground">Selected overlay</span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+              disabled={disabled}
+              onClick={() => remove(selected.id)}
+            >
+              <Trash2 aria-hidden="true" />
+              Delete text
+            </Button>
+          </div>
           <label className="block space-y-1 text-xs font-medium">
             Text content
             <textarea
@@ -132,27 +156,29 @@ export function TextOverlayControls({
             />
           </label>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-2 items-end gap-3">
             <label className="block space-y-1 text-xs font-medium">
               <span className="flex justify-between gap-2">
                 Font size
-                <span className="font-normal tabular-nums text-muted-foreground">
+                <span className="font-mono text-[11px] font-normal tabular-nums text-muted-foreground">
                   {Math.round(selected.fontScale * 100)}%
                 </span>
               </span>
-              <input
-                type="range"
-                min={FONT_MIN}
-                max={FONT_MAX}
-                step={0.005}
-                value={selected.fontScale}
-                disabled={disabled}
-                aria-label="Font size"
-                onChange={(event) =>
-                  update(selected.id, { fontScale: Number(event.target.value) })
-                }
-                className="mt-3 h-2 w-full accent-primary"
-              />
+              <span className="flex h-8 items-center">
+                <input
+                  type="range"
+                  min={FONT_MIN}
+                  max={FONT_MAX}
+                  step={0.005}
+                  value={selected.fontScale}
+                  disabled={disabled}
+                  aria-label="Font size"
+                  onChange={(event) =>
+                    update(selected.id, { fontScale: Number(event.target.value) })
+                  }
+                  className="h-1.5 w-full accent-brand"
+                />
+              </span>
             </label>
             <label className="block space-y-1 text-xs font-medium">
               Font family
@@ -184,40 +210,82 @@ export function TextOverlayControls({
                 className="h-8 w-full cursor-pointer rounded-md border border-border bg-background p-1 disabled:opacity-50"
               />
             </label>
-            <label className="block space-y-1 text-xs font-medium">
-              Background
-              <input
-                type="color"
-                value={selected.backgroundColor ?? "#000000"}
-                disabled={disabled}
-                aria-label="Background color"
-                onChange={(event) => update(selected.id, { backgroundColor: event.target.value })}
-                className="h-8 w-full cursor-pointer rounded-md border border-border bg-background p-1 disabled:opacity-50"
-              />
-            </label>
+            <div className="space-y-1 text-xs font-medium">
+              <div className="flex items-center justify-between gap-1">
+                <span>Background</span>
+                {selected.backgroundColor ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={disabled}
+                    aria-label="Clear background color"
+                    title="Make background transparent"
+                    onClick={() => update(selected.id, { backgroundColor: undefined })}
+                    className="text-[11px] font-normal text-muted-foreground"
+                  >
+                    <X className="size-3" aria-hidden="true" />
+                    Clear
+                  </Button>
+                ) : (
+                  <span className="text-[11px] font-normal text-muted-foreground">None</span>
+                )}
+              </div>
+              {selected.backgroundColor ? (
+                <input
+                  type="color"
+                  value={selected.backgroundColor}
+                  disabled={disabled}
+                  aria-label="Background color"
+                  onChange={(event) => update(selected.id, { backgroundColor: event.target.value })}
+                  className="h-8 w-full cursor-pointer rounded-md border border-border bg-background p-1 disabled:opacity-50"
+                />
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={disabled}
+                  aria-label="Add background color"
+                  onClick={() => update(selected.id, { backgroundColor: "#000000" })}
+                  className="h-8 w-full justify-start gap-2 font-normal text-muted-foreground"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="size-4 rounded-sm border border-dashed border-muted-foreground/60 bg-[repeating-linear-gradient(45deg,transparent,transparent_3px,rgba(0,0,0,0.08)_3px,rgba(0,0,0,0.08)_6px)]"
+                  />
+                  Transparent
+                </Button>
+              )}
+            </div>
           </div>
 
           <div className="flex items-center gap-2">
             <span className="text-xs font-medium">Align</span>
-            <div className="flex items-center gap-0.5 rounded-lg border border-border p-0.5">
+            <div className="flex items-center gap-0.5 rounded-lg bg-muted p-0.5">
               {([
                 { value: "left", icon: AlignLeft, label: "Left" },
                 { value: "center", icon: AlignCenter, label: "Center" },
                 { value: "right", icon: AlignRight, label: "Right" },
-              ] as const).map(({ value, icon: Icon, label }) => (
-                <Button
-                  key={value}
-                  type="button"
-                  size="icon-sm"
-                  variant={(selected.align ?? "center") === value ? "secondary" : "ghost"}
-                  disabled={disabled}
-                  aria-label={`Align ${label.toLowerCase()}`}
-                  aria-pressed={(selected.align ?? "center") === value}
-                  onClick={() => update(selected.id, { align: value })}
-                >
-                  <Icon aria-hidden="true" />
-                </Button>
-              ))}
+              ] as const).map(({ value, icon: Icon, label }) => {
+                const active = (selected.align ?? "center") === value;
+                return (
+                  <Button
+                    key={value}
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    disabled={disabled}
+                    aria-label={`Align ${label.toLowerCase()}`}
+                    aria-pressed={active}
+                    className={cn(
+                      active && "bg-background text-foreground shadow-xs hover:bg-background",
+                    )}
+                    onClick={() => update(selected.id, { align: value })}
+                  >
+                    <Icon aria-hidden="true" />
+                  </Button>
+                );
+              })}
             </div>
             <div className="ml-auto flex items-center gap-0.5">
               <Button
@@ -263,7 +331,7 @@ export function TextOverlayControls({
                     ),
                   })
                 }
-                className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                className="h-8 w-full rounded-md border border-border bg-background px-2 font-mono text-xs tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
               />
             </label>
             <label className="block space-y-1 text-xs font-medium">
@@ -271,33 +339,22 @@ export function TextOverlayControls({
               <input
                 type="number"
                 min={selected.startSec}
-                max={aRollDuration}
+                max={endBound}
                 step={0.1}
                 value={selected.endSec}
                 disabled={disabled}
                 onChange={(event) =>
                   update(selected.id, {
                     endSec: Math.max(
-                      Math.min(aRollDuration, Number(event.target.value) || 0),
+                      Math.min(endBound, Number(event.target.value) || 0),
                       selected.startSec + 0.1,
                     ),
                   })
                 }
-                className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                className="h-8 w-full rounded-md border border-border bg-background px-2 font-mono text-xs tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
               />
             </label>
           </div>
-
-          <Button
-            type="button"
-            variant="destructive"
-            size="sm"
-            disabled={disabled}
-            onClick={() => remove(selected.id)}
-          >
-            <Trash2 aria-hidden="true" />
-            Delete text
-          </Button>
         </div>
       )}
     </section>

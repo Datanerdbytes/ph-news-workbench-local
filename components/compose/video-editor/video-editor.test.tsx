@@ -84,11 +84,11 @@ describe("VideoEditor", () => {
     expect(container.querySelector('[role="dialog"]')).toBeNull();
   });
 
-  it("calls onClose from the Done button", () => {
+  it("calls onClose from the Back to Compose button", () => {
     const editorProps = props();
     render(<VideoEditor {...editorProps} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back to Compose" }));
     expect(editorProps.onClose).toHaveBeenCalledTimes(1);
   });
 
@@ -198,6 +198,7 @@ describe("VideoEditor", () => {
     const editorProps = props();
     render(<VideoEditor {...editorProps} />);
 
+    fireEvent.click(screen.getByRole("button", { name: /^Text$/ }));
     fireEvent.click(screen.getByRole("button", { name: /Add text/ }));
     expect(editorProps.onChange).toHaveBeenCalledTimes(1);
     const next = editorProps.onChange.mock.calls[0][0] as EditorTimeline;
@@ -212,9 +213,9 @@ describe("VideoEditor", () => {
     for (const button of dialog.querySelectorAll("button")) {
       expect((button as HTMLButtonElement).disabled).toBe(true);
     }
-    // Done stays disabled too — edits are locked, only Escape may close.
+    // The single exit stays disabled too — edits are locked, only Escape may close.
     expect(
-      (screen.getByRole("button", { name: "Done" }) as HTMLButtonElement).disabled,
+      (screen.getByRole("button", { name: "Back to Compose" }) as HTMLButtonElement).disabled,
     ).toBe(true);
   });
 
@@ -913,6 +914,7 @@ describe("VideoEditor undo/redo", () => {
   }
 
   function addText() {
+    fireEvent.click(screen.getByRole("button", { name: /^Text$/ }));
     fireEvent.click(screen.getByRole("button", { name: /Add text/ }));
   }
 

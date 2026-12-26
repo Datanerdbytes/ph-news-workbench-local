@@ -23,11 +23,15 @@ export function TextOverlayPreview({
   texts,
   time,
   disabled,
+  selectedId = null,
+  onSelect,
   onPositionChange,
 }: {
   texts: TextOverlay[];
   time: number;
   disabled: boolean;
+  selectedId?: string | null;
+  onSelect?: (id: string) => void;
   onPositionChange: (id: string, x: number, y: number) => void;
 }) {
   const boxRef = useRef<HTMLDivElement | null>(null);
@@ -39,6 +43,7 @@ export function TextOverlayPreview({
     if (disabled || event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
+    onSelect?.(overlay.id);
     event.currentTarget.setPointerCapture(event.pointerId);
     const bounds = boxRef.current?.getBoundingClientRect();
     if (!bounds || !bounds.width || !bounds.height) return;
@@ -96,33 +101,39 @@ export function TextOverlayPreview({
       onPointerCancel={endDrag}
       className="pointer-events-none absolute inset-0"
     >
-      {active.map((overlay) => (
-        <div
-          key={overlay.id}
-          role="button"
-          tabIndex={disabled ? -1 : 0}
-          aria-roledescription="movable text overlay"
-          aria-label={`Text overlay: ${overlay.text || "untitled"}. Use arrow keys to reposition.`}
-          onPointerDown={(event) => beginDrag(event, overlay)}
-          onKeyDown={(event) => keyDrag(event, overlay)}
-          className={cn(
-            "pointer-events-auto absolute max-w-[90%] -translate-x-1/2 -translate-y-1/2 whitespace-pre-wrap break-words text-center font-bold leading-tight",
-            disabled ? "cursor-not-allowed" : "cursor-move",
-          )}
-          style={{
-            left: `${overlay.x * 100}%`,
-            top: `${overlay.y * 100}%`,
-            fontSize: `${overlay.fontScale * 100}cqw`,
-            color: overlay.color,
-            fontFamily: overlay.fontFamily,
-            backgroundColor: overlay.backgroundColor,
-            textAlign: overlay.align ?? "center",
-            textShadow: "0 1px 3px rgba(0, 0, 0, 0.8)",
-          }}
-        >
-          {overlay.text}
-        </div>
-      ))}
+      {active.map((overlay) => {
+        const isSelected = selectedId === overlay.id;
+        return (
+          <div
+            key={overlay.id}
+            role="button"
+            tabIndex={disabled ? -1 : 0}
+            aria-roledescription="movable text overlay"
+            aria-label={`Text overlay: ${overlay.text || "untitled"}. Use arrow keys to reposition.`}
+            onPointerDown={(event) => beginDrag(event, overlay)}
+            onFocus={() => onSelect?.(overlay.id)}
+            onKeyDown={(event) => keyDrag(event, overlay)}
+            className={cn(
+              "pointer-events-auto absolute max-w-[90%] -translate-x-1/2 -translate-y-1/2 whitespace-pre-wrap break-words text-center font-bold leading-tight",
+              overlay.backgroundColor && "rounded-sm px-2 py-0.5",
+              isSelected && "rounded-sm outline outline-2 outline-offset-2 outline-brand",
+              disabled ? "cursor-not-allowed" : "cursor-move",
+            )}
+            style={{
+              left: `${overlay.x * 100}%`,
+              top: `${overlay.y * 100}%`,
+              fontSize: `${overlay.fontScale * 100}cqw`,
+              color: overlay.color,
+              fontFamily: overlay.fontFamily,
+              backgroundColor: overlay.backgroundColor,
+              textAlign: overlay.align ?? "center",
+              textShadow: overlay.backgroundColor ? undefined : "0 1px 3px rgba(0, 0, 0, 0.8)",
+            }}
+          >
+            {overlay.text}
+          </div>
+        );
+      })}
     </div>
   );
 }

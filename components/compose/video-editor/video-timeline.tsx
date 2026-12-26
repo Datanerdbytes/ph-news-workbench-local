@@ -57,7 +57,7 @@ import {
 import { cn } from "@/lib/utils";
 
 export type TrackSelection =
-  | { kind: "aRoll"; which: "start" | "end" }
+  | { kind: "aRoll"; which: "start" | "end"; id?: string }
   | { kind: "bRoll"; id: string }
   | { kind: "image"; id: string }
   | { kind: "text"; id: string }
@@ -66,6 +66,8 @@ export type TrackSelection =
 export type TimelineHandle = {
   playhead: number;
   seekTo: (timelineTime: number) => void;
+  togglePlayback: () => void;
+  splitAtPlayhead: () => void;
 };
 
 /** Lanes the Split button can target (the last lane the user worked in). */
@@ -163,11 +165,26 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
-function timeLabel(seconds: number): string {
+export function formatTimecode(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "0:00.0";
-  const minutes = Math.floor(seconds / 60);
-  const rest = seconds - minutes * 60;
-  return `${minutes}:${rest.toFixed(1).padStart(4, "0")}`;
+  const totalTenths = Math.floor(seconds * 10 + 1e-6);
+  const tenths = totalTenths % 10;
+  const totalSeconds = Math.floor(totalTenths / 10);
+  const minutes = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${minutes}:${String(secs).padStart(2, "0")}.${tenths}`;
+}
+
+const LANE_CONFIG: Record<SplitLane, { label: string; splitLabel: string; reorderKind?: TimelineLayerKind }> = {
+  aRoll: { label: "A-roll", splitLabel: "A-roll" },
+  broll: { label: "B-roll", splitLabel: "B-roll", reorderKind: "broll" },
+  text: { label: "Text", splitLabel: "text", reorderKind: "text" },
+  image: { label: "Images", splitLabel: "image", reorderKind: "image" },
+  avatar: { label: "Avatar", splitLabel: "avatar", reorderKind: "avatar" },
+};
+
+function splitLaneLabel(lane: SplitLane): string {
+  return LANE_CONFIG[lane].splitLabel;
 }
 
 function computeSegmentLayouts(
@@ -195,6 +212,8 @@ export function VideoTimeline({
   pixelsPerSecond: initialPixelsPerSecond = 80,
   avatarUrl,
   avatarDuration = 0,
+  selected = null,
+  onSelect,
 }: {
   aRollUrl: string;
   aRollDuration: number;
@@ -208,6 +227,10 @@ export function VideoTimeline({
   avatarUrl?: string;
   /** Avatar source length in seconds; bounds avatar trim handles. */
   avatarDuration?: number;
+  /** Currently selected track item from the editor or sidebar. */
+  selected?: TrackSelection | null;
+  /** Notify the editor when a user selects a clip directly on the timeline. */
+  onSelect?: (selected: TrackSelection) => void;
 }) {
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -231,7 +254,8 @@ export function VideoTimeline({
       return DEFAULT_LANE_HEIGHT_PX;
     }
   });
-  const clipHeightPx = Math.max(12, laneHeightPx - 18);
+  const clipTopPx = 4;
+  const clipHeightPx = Math.max(20, laneHeightPx - clipTopPx * 2);
   const [pixelsPerSecond, setPixelsPerSecond] = useState(() =>
     clamp(
       initialPixelsPerSecond,
@@ -312,60 +336,102 @@ export function VideoTimeline({
     onChange({ ...timeline, trackOrder: [...displayOrder].reverse() });
   }
 
-  function renderLaneHeader(kind: TimelineLayerKind, label: string) {
-    const index = laneIndex(kind);
+  function renderTrackHeaderRow(lane: SplitLane) {
+    const config = LANE_CONFIG[lane];
+    const label = config.label;
+    const reorderKind = config.reorderKind;
+    const order = reorderKind ? 1 + laneIndex(reorderKind) : 0;
+    const isActive = splitLane === lane;
+    const index = reorderKind ? laneIndex(reorderKind) : -1;
     const swap = (direction: -1 | 1) => {
+      if (!reorderKind) return;
       const target = index + direction;
       if (target < 0 || target >= displayLanes.length) return;
       const next = [...displayLanes];
       [next[index], next[target]] = [next[target], next[index]];
       commitLaneOrder(next);
     };
+    const handleGripDown = (e: ReactPointerEvent<HTMLElement>) => {
+      if (!reorderKind) return;
+      // beginDrag only writes dragRef inside the pointer event, never during render.
+      beginDrag(e, {
+        kind: "lane-reorder",
+        pointerId: e.pointerId,
+        layer: reorderKind,
+        startY: e.clientY,
+        startIndex: index,
+      });
+    };
+    const handleGripMove = (e: ReactPointerEvent<HTMLElement>) => moveDrag(e);
+    const handleGripUp = (e: ReactPointerEvent<HTMLElement>) => endDrag(e);
     return (
-      <div className="absolute left-1 top-1 z-10 flex items-center gap-0.5">
-        <button
-          type="button"
-          aria-label={`Reorder ${label} layer`}
-          title="Drag to reorder layer"
-          disabled={disabled}
-          className="grid size-5 cursor-grab touch-none place-items-center rounded text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-          onPointerDown={(e) =>
-            beginDrag(e, {
-              kind: "lane-reorder",
-              pointerId: e.pointerId,
-              layer: kind,
-              startY: e.clientY,
-              startIndex: index,
-            })
-          }
+      <div
+        key={`header-${lane}`}
+        style={{ order, height: laneHeightPx }}
+        onPointerDown={() => setSplitLane(lane)}
+        className={cn(
+          "flex items-center gap-0.5 border-b border-border/60 px-1 transition-colors last:border-b-0",
+          isActive
+            ? "bg-brand/5 text-foreground shadow-[inset_2px_0_0_var(--brand)]"
+            : "bg-surface-2 text-muted-foreground",
+        )}
+      >
+        {reorderKind ? (
+          <>
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              aria-label={`Reorder ${label} layer`}
+              title="Drag to reorder layer"
+              disabled={disabled}
+              className="size-6 shrink-0 cursor-grab touch-none hover:bg-muted"
+              onPointerDown={handleGripDown}
+              onPointerMove={handleGripMove}
+              onPointerUp={handleGripUp}
+              onPointerCancel={handleGripUp}
+            >
+              <GripVertical className="size-3.5" aria-hidden="true" />
+            </Button>
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              aria-label={`Move ${label} layer up`}
+              title="Bring layer forward"
+              disabled={disabled || index <= 0}
+              onClick={() => swap(-1)}
+              className="size-6 shrink-0 hover:bg-muted"
+            >
+              <ChevronUp className="size-3.5" aria-hidden="true" />
+            </Button>
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              aria-label={`Move ${label} layer down`}
+              title="Send layer backward"
+              disabled={disabled || index >= displayLanes.length - 1}
+              onClick={() => swap(1)}
+              className="size-6 shrink-0 hover:bg-muted"
+            >
+              <ChevronDown className="size-3.5" aria-hidden="true" />
+            </Button>
+          </>
+        ) : (
+          <span className="w-[72px] shrink-0" aria-hidden="true" />
+        )}
+        <span
+          aria-hidden="true"
+          className="ml-0.5 size-2 shrink-0 rounded-full"
+          style={{ backgroundColor: `var(--track-${lane}-accent)` }}
+        />
+        <span
+          className={cn(
+            "ml-1 truncate text-[11px] leading-none",
+            isActive ? "font-semibold text-foreground" : "font-medium",
+          )}
         >
-          <GripVertical className="h-3 w-3" aria-hidden="true" />
-        </button>
-        <Button
-          type="button"
-          size="icon-sm"
-          variant="ghost"
-          className="h-5 w-5"
-          aria-label={`Move ${label} layer up`}
-          title="Bring layer forward"
-          disabled={disabled || index <= 0}
-          onClick={() => swap(-1)}
-        >
-          <ChevronUp className="h-3 w-3" aria-hidden="true" />
-        </Button>
-        <Button
-          type="button"
-          size="icon-sm"
-          variant="ghost"
-          className="h-5 w-5"
-          aria-label={`Move ${label} layer down`}
-          title="Send layer backward"
-          disabled={disabled || index >= displayLanes.length - 1}
-          onClick={() => swap(1)}
-        >
-          <ChevronDown className="h-3 w-3" aria-hidden="true" />
-        </Button>
-        <span className="ml-0.5 text-[9px] font-medium text-muted-foreground">
           {label}
         </span>
       </div>
@@ -424,6 +490,63 @@ export function VideoTimeline({
     if (video) video.currentTime = timelineToSourceTime(clamped);
   }
 
+  function togglePlayback() {
+    const video = videoRef.current;
+    if (!video) return;
+    if (playing) {
+      video.pause();
+      setPlaying(false);
+    } else {
+      if (time >= extent) seekTo(0);
+      void video.play().catch(() => setPlaying(false));
+      setPlaying(true);
+    }
+  }
+
+  function splitAtPlayhead() {
+    if (disabled) return;
+    // Split cuts only the selected lane (the last lane clicked,
+    // focused, or dragged in; A-roll by default) — never every
+    // track at once.
+    switch (splitLane) {
+      case "avatar": {
+        if (!avatarUrl) return;
+        const nextAvatarClips = splitAvatarClipsAt(avatarClips, time);
+        if (nextAvatarClips !== avatarClips) {
+          onChange({ ...timeline, avatarClips: nextAvatarClips });
+        }
+        return;
+      }
+      case "broll": {
+        const nextBRoll = splitBRollClipsAt(timeline.bRoll, time);
+        if (nextBRoll !== timeline.bRoll) {
+          onChange({ ...timeline, bRoll: nextBRoll });
+        }
+        return;
+      }
+      case "image": {
+        const current = timeline.images ?? [];
+        const nextImages = splitImageClipsAt(current, time);
+        if (nextImages !== current) {
+          onChange({ ...timeline, images: nextImages });
+        }
+        return;
+      }
+      case "text": {
+        const nextTexts = splitTextOverlaysAt(timeline.texts, time);
+        if (nextTexts !== timeline.texts) {
+          onChange({ ...timeline, texts: nextTexts });
+        }
+        return;
+      }
+      default:
+        onChange({
+          ...timeline,
+          aRoll: splitSegmentAt(timeline.aRoll, time, aRollDuration),
+        });
+    }
+  }
+
   useEffect(() => {
     latestRef.current = { time, totalDuration, extent };
   });
@@ -442,7 +565,13 @@ export function VideoTimeline({
         video.currentTime = timelineToSource(segmentsRef.current, clamped);
       }
     },
-  }), [scrollToPlayhead]);
+    togglePlayback() {
+      togglePlayback();
+    },
+    splitAtPlayhead() {
+      splitAtPlayhead();
+    },
+  }));
 
   /**
    * Pointer x → timeline time (the lane is in compacted timeline coords).
@@ -483,11 +612,46 @@ export function VideoTimeline({
     event.stopPropagation();
     // Working in a lane makes it the Split target (scrubbing/reordering
     // the lane stack itself does not).
-    if (state.kind.startsWith("segment-")) setSplitLane("aRoll");
-    else if (state.kind.startsWith("broll-")) setSplitLane("broll");
-    else if (state.kind.startsWith("image-")) setSplitLane("image");
-    else if (state.kind.startsWith("text-")) setSplitLane("text");
-    else if (state.kind.startsWith("avatar-")) setSplitLane("avatar");
+    if (
+      state.kind === "segment-start" ||
+      state.kind === "segment-end" ||
+      state.kind === "segment-move"
+    ) {
+      setSplitLane("aRoll");
+      onSelect?.({
+        kind: "aRoll",
+        which: state.kind === "segment-start" ? "start" : "end",
+        id: state.id,
+      });
+    } else if (
+      state.kind === "broll-move" ||
+      state.kind === "broll-start" ||
+      state.kind === "broll-end"
+    ) {
+      setSplitLane("broll");
+      onSelect?.({ kind: "bRoll", id: state.clip.id });
+    } else if (
+      state.kind === "image-move" ||
+      state.kind === "image-start" ||
+      state.kind === "image-end"
+    ) {
+      setSplitLane("image");
+      onSelect?.({ kind: "image", id: state.clip.id });
+    } else if (
+      state.kind === "text-move" ||
+      state.kind === "text-start" ||
+      state.kind === "text-end"
+    ) {
+      setSplitLane("text");
+      onSelect?.({ kind: "text", id: state.overlay.id });
+    } else if (
+      state.kind === "avatar-move" ||
+      state.kind === "avatar-start" ||
+      state.kind === "avatar-end"
+    ) {
+      setSplitLane("avatar");
+      onSelect?.({ kind: "avatar", id: state.clip.id });
+    }
     event.currentTarget.setPointerCapture(event.pointerId);
     dragRef.current = { ...state, pointerId: event.pointerId };
   }
@@ -558,7 +722,7 @@ export function VideoTimeline({
             );
       onChange(
         { ...timeline, aRoll: nextAroll },
-        { kind: "aRoll", which: drag.kind === "segment-start" ? "start" : "end" },
+        { kind: "aRoll", which: drag.kind === "segment-start" ? "start" : "end", id: drag.id },
       );
       return;
     }
@@ -812,19 +976,6 @@ export function VideoTimeline({
     }
   }
 
-  function togglePlayback() {
-    const video = videoRef.current;
-    if (!video) return;
-    if (playing) {
-      video.pause();
-      setPlaying(false);
-    } else {
-      if (time >= extent) seekTo(0);
-      void video.play().catch(() => setPlaying(false));
-      setPlaying(true);
-    }
-  }
-
   function nudge(
     event: KeyboardEvent<HTMLElement>,
     apply: (delta: number) => void,
@@ -971,7 +1122,7 @@ export function VideoTimeline({
   }, [timeline.aRoll.muted, segments, time]);
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2" data-testid="video-timeline">
       <video
         ref={videoRef}
         src={aRollUrl}
@@ -984,7 +1135,7 @@ export function VideoTimeline({
         aria-hidden="true"
         data-testid="timeline-a-roll"
       />
-      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         <Button
           type="button"
           variant="outline"
@@ -992,6 +1143,7 @@ export function VideoTimeline({
           onClick={togglePlayback}
           disabled={disabled}
           aria-label={playing ? "Pause preview" : "Play preview"}
+          title={playing ? "Pause (Space)" : "Play (Space)"}
         >
           {playing ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
         </Button>
@@ -1001,58 +1153,21 @@ export function VideoTimeline({
           size="sm"
           disabled={disabled}
           aria-label="Split at playhead"
-          title={`Split the ${splitLane === "aRoll" ? "A-roll" : splitLane === "avatar" ? "avatar clip" : splitLane === "broll" ? "B-roll clip" : splitLane === "image" ? "image clip" : "text overlay"} at the playhead`}
-          onClick={() => {
-            // Split cuts only the selected lane (the last lane clicked,
-            // focused, or dragged in; A-roll by default) — never every
-            // track at once.
-            switch (splitLane) {
-              case "avatar": {
-                if (!avatarUrl) return;
-                const nextAvatarClips = splitAvatarClipsAt(avatarClips, time);
-                if (nextAvatarClips !== avatarClips) {
-                  onChange({ ...timeline, avatarClips: nextAvatarClips });
-                }
-                return;
-              }
-              case "broll": {
-                const nextBRoll = splitBRollClipsAt(timeline.bRoll, time);
-                if (nextBRoll !== timeline.bRoll) {
-                  onChange({ ...timeline, bRoll: nextBRoll });
-                }
-                return;
-              }
-              case "image": {
-                const current = timeline.images ?? [];
-                const nextImages = splitImageClipsAt(current, time);
-                if (nextImages !== current) {
-                  onChange({ ...timeline, images: nextImages });
-                }
-                return;
-              }
-              case "text": {
-                const nextTexts = splitTextOverlaysAt(timeline.texts, time);
-                if (nextTexts !== timeline.texts) {
-                  onChange({ ...timeline, texts: nextTexts });
-                }
-                return;
-              }
-              default:
-                onChange({
-                  ...timeline,
-                  aRoll: splitSegmentAt(timeline.aRoll, time, aRollDuration),
-                });
-            }
-          }}
+          title={`Split the ${splitLane === "aRoll" ? "A-roll" : splitLane === "avatar" ? "avatar clip" : splitLane === "broll" ? "B-roll clip" : splitLane === "image" ? "image clip" : "text overlay"} at the playhead (S)`}
+          onClick={splitAtPlayhead}
         >
           <Scissors aria-hidden="true" />
-          Split
+          {`Split ${splitLaneLabel(splitLane)}`}
         </Button>
-        <span className="tabular-nums">
-          {timeLabel(time)} / {timeLabel(extent)}
+        <span
+          className="font-mono text-[11px] tabular-nums text-foreground"
+          data-testid="timeline-clock"
+        >
+          {formatTimecode(time)}{" "}
+          <span className="text-muted-foreground">/ {formatTimecode(extent)}</span>
         </span>
-        <div className="ml-auto flex items-center gap-1.5">
-          <span className="text-[10px] font-medium text-muted-foreground">Tracks</span>
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-medium text-muted-foreground">Tracks</span>
           <input
             type="range"
             min={MIN_LANE_HEIGHT_PX}
@@ -1062,11 +1177,12 @@ export function VideoTimeline({
             disabled={disabled}
             aria-label="Track height"
             title="Track height"
-            className="h-1.5 w-16 accent-primary"
+            className="h-1.5 w-16 accent-brand"
             onChange={(event) =>
               setLaneHeightPx(snapLaneHeight(Number(event.target.value)))
             }
           />
+          <span className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
           <Button
             type="button"
             variant="outline"
@@ -1086,7 +1202,7 @@ export function VideoTimeline({
             value={pixelsPerSecond}
             disabled={disabled}
             aria-label="Timeline zoom"
-            className="h-1.5 w-28 accent-primary"
+            className="h-1.5 w-24 accent-brand sm:w-28"
             onChange={(event) =>
               setPixelsPerSecond(
                 clamp(
@@ -1122,705 +1238,352 @@ export function VideoTimeline({
         </div>
       </div>
 
-      <div
-        ref={scrollRef}
-        className="overflow-x-auto rounded-md border border-border bg-muted/30"
-      >
+      <div className="flex overflow-hidden rounded-lg border border-border bg-muted/25">
+        {/* Pinned left track header column: stays visible while scrolling long clips. */}
+        <div className="flex w-36 shrink-0 flex-col border-r border-border bg-surface-2 sm:w-40">
+          <div className="flex h-7 items-center border-b border-border px-2.5 text-[11px] font-medium text-muted-foreground">
+            Layers
+          </div>
+          <div className="flex flex-col">
+            {renderTrackHeaderRow("aRoll")}
+            {renderTrackHeaderRow("broll")}
+            {renderTrackHeaderRow("text")}
+            {renderTrackHeaderRow("image")}
+            {avatarUrl ? renderTrackHeaderRow("avatar") : null}
+          </div>
+        </div>
+
+        {/* Scrollable timeline canvas sharing one horizontal time coordinate space. */}
         <div
-          className="relative"
-          style={{ width: contentWidth, minWidth: "100%" }}
+          ref={scrollRef}
+          className="min-w-0 flex-1 overflow-x-auto"
         >
-          {/* Ruler */}
           <div
-            role="slider"
-            tabIndex={disabled ? -1 : 0}
-            aria-label="Timeline playhead"
-            aria-valuemin={0}
-            aria-valuemax={Number(extent.toFixed(1))}
-            aria-valuenow={Number(time.toFixed(1))}
-            aria-valuetext={`${timeLabel(time)} of ${timeLabel(extent)}`}
-            aria-disabled={disabled}
-            onPointerDown={(e) => {
-              beginDrag(e, { kind: "scrub", pointerId: e.pointerId });
-              seekTo(timeAtClientX(e.clientX));
-            }}
-            onPointerMove={moveDrag}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-            onKeyDown={(e) => nudge(e, (delta) => seekTo(time + delta))}
-            className="relative h-6 cursor-ew-resize touch-none select-none border-b border-border bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            className="relative"
+            style={{ width: contentWidth, minWidth: "100%" }}
           >
-            {Array.from(
-              { length: Math.floor(extent / rulerStepSeconds) + 1 },
-              (_, i) => i * rulerStepSeconds,
-            ).map((sec) => (
-              <span
-                key={sec}
-                className="pointer-events-none absolute top-0 h-full border-l border-border/70 pl-1 text-[9px] leading-6 text-muted-foreground"
-                style={{ left: sec * pixelsPerSecond }}
-              >
-                {`${sec}s`}
-              </span>
-            ))}
+            {/* Full-height playhead spanning ruler + all track lanes. */}
             <div
               data-testid="playhead"
-              className="pointer-events-none absolute top-0 z-20 h-full w-px bg-primary"
+              className="pointer-events-none absolute bottom-0 top-0 z-20 w-[1.5px] -translate-x-px bg-brand"
               style={playheadStyle}
-            />
-          </div>
-
-          {/* Track lanes share the ruler's coordinate space and drag surface. */}
-          <div
-            ref={laneRef}
-            data-testid="timeline-lane"
-            onPointerMove={moveDrag}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-            onPointerDownCapture={(e) => {
-              const laneEl = (e.target as HTMLElement).closest<HTMLElement>("[data-lane]");
-              if (laneEl?.dataset.lane) setSplitLane(laneEl.dataset.lane as SplitLane);
-            }}
-            onFocusCapture={(e) => {
-              const laneEl = (e.target as HTMLElement).closest<HTMLElement>("[data-lane]");
-              if (laneEl?.dataset.lane) setSplitLane(laneEl.dataset.lane as SplitLane);
-            }}
-            className="relative flex flex-col"
-          >
-            {/* A-roll segments laid end-to-end in playback (compacted
-                timeline) order. Removed source simply does not appear; each
-                segment's edges drag its own source bounds. */}
-            <div
-              data-lane="aRoll"
-              className="relative border-b border-border/60 bg-card/40"
-              style={{ order: 0, height: laneHeightPx }}
             >
-              <span className="pointer-events-none absolute left-1 top-1 z-10 text-[9px] font-medium text-muted-foreground">
-                A-roll
-              </span>
-              {displaySegments.map((segment, index) => {
-                const left = segmentLayouts[index].left;
-                const width = Math.max(
-                  segmentLayouts[index].length * pixelsPerSecond,
-                  12,
-                );
-                const label = `Segment ${index + 1}`;
-                return (
-                  <div
-                    key={segment.id}
-                    data-testid={`a-roll-segment-${segment.id}`}
-                    role="group"
-                    aria-label={label}
-                    title="Drag to reorder this segment"
-                    onPointerDown={(e) => {
-                      const canonicalLayouts = computeSegmentLayouts(segments, pixelsPerSecond);
-                      const canonicalIndex = segments.findIndex((s) => s.id === segment.id);
-                      const startSec = canonicalLayouts[canonicalIndex].left / pixelsPerSecond;
-                      beginDrag(e, {
-                        kind: "segment-move",
-                        pointerId: e.pointerId,
-                        id: segment.id,
-                        grabOffsetSec: timeAtClientX(e.clientX) - startSec,
-                        originalIndex: canonicalIndex,
-                        previewIndex: canonicalIndex,
-                        snapshot: segments.map((s, i) => ({
-                          id: s.id,
-                          startSec: s.startSec,
-                          endSec: s.endSec,
-                          timelineStartSec: canonicalLayouts[i].left / pixelsPerSecond,
-                          timelineEndSec:
-                            canonicalLayouts[i].left / pixelsPerSecond +
-                            canonicalLayouts[i].length,
-                        })),
-                      });
-                    }}
-                    className="absolute top-[18px] z-10 flex h-[18px] cursor-move touch-none items-center gap-0.5 rounded bg-primary/40 px-0.5"
-                    style={{ left, width, top: 18, height: clipHeightPx }}
-                  >
-                    {(["start", "end"] as const).map((edge) => (
-                      <span
-                        key={edge}
-                        role="slider"
-                        tabIndex={disabled ? -1 : 0}
-                        aria-label={`Trim segment ${index + 1} ${edge}`}
-                        aria-valuemin={0}
-                        aria-valuemax={Number(aRollDuration.toFixed(1))}
-                        aria-valuenow={Number(
-                          (edge === "start"
-                            ? segment.startSec
-                            : segment.endSec
-                          ).toFixed(1),
-                        )}
-                        aria-disabled={disabled}
-                        onPointerDown={(e) =>
-                          beginDrag(e, {
-                            kind:
-                              edge === "start"
-                                ? "segment-start"
-                                : "segment-end",
-                            pointerId: e.pointerId,
-                            id: segment.id,
-                            originTime: timeAtClientX(e.clientX),
-                            originalStartSec: segment.startSec,
-                            originalEndSec: segment.endSec,
-                          })
-                        }
-                        onKeyDown={(e) =>
-                          nudge(e, (delta) => {
-                            const nextAroll =
-                              edge === "start"
-                                ? adjustSegmentStart(
-                                    timeline.aRoll,
-                                    segment.id,
-                                    segment.startSec + delta,
-                                    aRollDuration,
-                                  )
-                                : adjustSegmentEnd(
-                                    timeline.aRoll,
-                                    segment.id,
-                                    segment.endSec + delta,
-                                    aRollDuration,
-                                  );
-                            onChange(
-                              { ...timeline, aRoll: nextAroll },
-                              { kind: "aRoll", which: edge },
-                            );
-                          })
-                        }
-                        className={cn(
-                          "absolute top-0 h-full w-2 cursor-ew-resize touch-none bg-primary-foreground/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          edge === "start" ? "left-0" : "right-0",
-                          disabled && "cursor-not-allowed opacity-50",
-                        )}
-                      />
-                    ))}
-                    {index > 0 ? (
-                      <Button
-                        type="button"
-                        size="icon-sm"
-                        variant="ghost"
-                        disabled={disabled}
-                        aria-label={`Move segment ${segment.id} left`}
-                        title="Move earlier"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={() =>
-                          onChange(
-                            {
-                              ...timeline,
-                              aRoll: moveSegment(timeline.aRoll, segment.id, index - 1, aRollDuration),
-                            },
-                          )
-                        }
-                      >
-                        <ArrowLeft aria-hidden="true" />
-                      </Button>
-                    ) : null}
-                    {index < segments.length - 1 ? (
-                      <Button
-                        type="button"
-                        size="icon-sm"
-                        variant="ghost"
-                        disabled={disabled}
-                        aria-label={`Move segment ${segment.id} right`}
-                        title="Move later"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={() =>
-                          onChange(
-                            {
-                              ...timeline,
-                              aRoll: moveSegment(timeline.aRoll, segment.id, index + 1, aRollDuration),
-                            },
-                          )
-                        }
-                      >
-                        <ArrowRight aria-hidden="true" />
-                      </Button>
-                    ) : null}
-                    {segments.length > 1 ? (
-                      <Button
-                        type="button"
-                        size="icon-sm"
-                        variant="ghost"
-                        disabled={disabled}
-                        aria-label={`Delete segment ${segment.id}`}
-                        title="Remove this segment"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={() =>
-                          onChange(
-                            {
-                              ...timeline,
-                              aRoll: removeSegment(timeline.aRoll, segment.id, aRollDuration),
-                            },
-                          )
-                        }
-                      >
-                        <Trash2 aria-hidden="true" />
-                      </Button>
-                    ) : null}
-                    <Button
-                      type="button"
-                      size="icon-sm"
-                      variant="ghost"
-                      disabled={disabled}
-                      aria-label={
-                        segment.muted
-                          ? `Unmute segment ${index + 1}`
-                          : `Mute segment ${index + 1}`
-                      }
-                      title={
-                        segment.muted
-                          ? "Unmute this segment"
-                          : "Mute only this segment"
-                      }
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={() =>
-                        onChange({
-                          ...timeline,
-                          aRoll: {
-                            ...timeline.aRoll,
-                            trim: null,
-                            segments: segments.map((s) => {
-                              if (s.id !== segment.id) return s;
-                              if (s.muted) {
-                                const { muted: _muted, ...rest } = s;
-                                return rest;
-                              }
-                              return { ...s, muted: true };
-                            }),
-                          },
-                        })
-                      }
-                    >
-                      {segment.muted ? (
-                        <VolumeX aria-hidden="true" />
-                      ) : (
-                        <Volume2 aria-hidden="true" />
-                      )}
-                    </Button>
-                  </div>
-                );
-              })}
+              <span
+                aria-hidden="true"
+                className="absolute -left-[4px] top-0 h-2.5 w-[9px] rounded-b-sm bg-brand"
+              />
             </div>
 
-            {/* B-roll track */}
+            {/* Ruler */}
             <div
-              data-lane="broll"
-              className={cn(
-                "relative border-b border-border/60 bg-card/20",
-                hoverLane === "broll" && "bg-primary/10 ring-2 ring-inset ring-primary/60",
-              )}
-              style={{ order: 1 + laneIndex("broll"), height: laneHeightPx }}
+              role="slider"
+              tabIndex={disabled ? -1 : 0}
+              aria-label="Timeline playhead"
+              aria-valuemin={0}
+              aria-valuemax={Number(extent.toFixed(1))}
+              aria-valuenow={Number(time.toFixed(1))}
+              aria-valuetext={`${formatTimecode(time)} of ${formatTimecode(extent)}`}
+              aria-disabled={disabled}
+              onPointerDown={(e) => {
+                beginDrag(e, { kind: "scrub", pointerId: e.pointerId });
+                seekTo(timeAtClientX(e.clientX));
+              }}
+              onPointerMove={moveDrag}
+              onPointerUp={endDrag}
+              onPointerCancel={endDrag}
+              onKeyDown={(e) => nudge(e, (delta) => seekTo(time + delta))}
+              className="relative h-7 cursor-ew-resize touch-none select-none border-b border-border bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand"
             >
-              {renderLaneHeader("broll", "B-roll")}
-              {timeline.bRoll.map((clip) => {
-                const left = clip.timelineStartSec * pixelsPerSecond;
-                const width = Math.max(clip.durationSec * pixelsPerSecond, 12);
-                return (
-                  <div
-                    key={clip.id}
-                    role="button"
-                    tabIndex={disabled ? -1 : 0}
-                    aria-label={`B-roll clip ${clip.file.name}. Arrow keys move.`}
-                    aria-roledescription="movable B-roll clip"
-                    aria-disabled={disabled}
-                    onPointerDown={(e) =>
-                      beginDrag(e, {
-                        kind: "broll-move",
-                        pointerId: e.pointerId,
-                        clip,
-                        grabOffsetSec:
-                          timeAtClientX(e.clientX) - clip.timelineStartSec,
-                      })
-                    }
-                    onKeyDown={(e) =>
-                      nudge(e, (delta) => {
-                        const start = Math.max(0, clip.timelineStartSec + delta);
-                        onChange(
-                          {
-                            ...timeline,
-                            bRoll: timeline.bRoll.map((c) =>
-                              c.id === clip.id ? { ...c, timelineStartSec: start } : c,
-                            ),
-                          },
-                          { kind: "bRoll", id: clip.id },
-                        );
-                      })
-                    }
-                    className={cn(
-                      "absolute top-[18px] flex h-[18px] cursor-move touch-none select-none items-center overflow-hidden rounded bg-emerald-500/70 px-3 text-[9px] font-medium text-emerald-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      disabled && "cursor-not-allowed opacity-50",
-                    )}
-                    style={{ left, width, top: 18, height: clipHeightPx }}
-                  >
-                    <span className="pointer-events-none truncate">{clip.file.name}</span>
-                    <button
-                      type="button"
-                      aria-label={
-                        clip.muted
-                          ? `Unmute B-roll clip ${clip.file.name}`
-                          : `Mute B-roll clip ${clip.file.name}`
-                      }
-                      title={clip.muted ? "Unmute this clip" : "Mute only this clip"}
-                      disabled={disabled}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={() =>
-                        onChange(
-                          {
-                            ...timeline,
-                            bRoll: timeline.bRoll.map((c) => {
-                              if (c.id !== clip.id) return c;
-                              if (c.muted) {
-                                const { muted: _muted, ...rest } = c;
-                                return rest;
-                              }
-                              return { ...c, muted: true };
-                            }),
-                          },
-                          { kind: "bRoll", id: clip.id },
-                        )
-                      }
-                      className="absolute right-0.5 top-1/2 grid size-3.5 -translate-y-1/2 cursor-pointer place-items-center rounded-full bg-emerald-950/40 text-emerald-100 hover:bg-emerald-950/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {clip.muted ? (
-                        <VolumeX aria-hidden="true" className="size-2.5" />
-                      ) : (
-                        <Volume2 aria-hidden="true" className="size-2.5" />
-                      )}
-                    </button>
-                    {(["start", "end"] as const).map((edge) => (
-                      <span
-                        key={edge}
-                        role="slider"
-                        tabIndex={disabled ? -1 : 0}
-                        aria-label={`Resize B-roll ${edge}`}
-                        aria-valuemin={0}
-                        aria-valuemax={Number(extent.toFixed(1))}
-                        aria-valuenow={Number(
-                          (edge === "start"
-                            ? clip.timelineStartSec
-                            : clip.timelineStartSec + clip.durationSec
-                          ).toFixed(1),
-                        )}
-                        aria-disabled={disabled}
-                        onPointerDown={(e) =>
-                          beginDrag(e, {
-                            kind: edge === "start" ? "broll-start" : "broll-end",
-                            pointerId: e.pointerId,
-                            clip,
-                            grabOffsetSec: 0,
-                          })
-                        }
-                        onKeyDown={(e) =>
-                          nudge(e, (delta) => {
-                            let next: BRollClip;
-                            if (edge === "start") {
-                              const start = clamp(
-                                clip.timelineStartSec + delta,
-                                0,
-                                clip.timelineStartSec + clip.durationSec - MIN_CLIP_SECONDS,
-                              );
-                              next = {
-                                ...clip,
-                                timelineStartSec: start,
-                                sourceStartSec: Math.max(
-                                  0,
-                                  clip.sourceStartSec + (start - clip.timelineStartSec),
-                                ),
-                                durationSec: clip.durationSec - (start - clip.timelineStartSec),
-                              };
-                            } else {
-                              next = {
-                                ...clip,
-                                durationSec: Math.max(
-                                  MIN_CLIP_SECONDS,
-                                  clip.durationSec + delta,
-                                ),
-                              };
-                            }
-                            onChange(
-                              {
-                                ...timeline,
-                                bRoll: timeline.bRoll.map((c) =>
-                                  c.id === clip.id ? next : c,
-                                ),
-                              },
-                              { kind: "bRoll", id: clip.id },
-                            );
-                          })
-                        }
-                        className={cn(
-                          "absolute top-0 h-full w-2 cursor-ew-resize touch-none bg-emerald-900/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          edge === "start" ? "left-0" : "right-0",
-                        )}
-                      />
-                    ))}
-                  </div>
-                );
-              })}
+              {Array.from(
+                { length: Math.floor(extent / rulerStepSeconds) + 1 },
+                (_, i) => i * rulerStepSeconds,
+              ).map((sec) => (
+                <span
+                  key={sec}
+                  className="pointer-events-none absolute top-0 h-full border-l border-border/80 pl-1.5 font-mono text-[11px] leading-7 tabular-nums text-muted-foreground"
+                  style={{ left: sec * pixelsPerSecond }}
+                >
+                  {`${sec}s`}
+                </span>
+              ))}
             </div>
 
-            {/* Text track */}
+            {/* Track lanes share the ruler's coordinate space and drag surface. */}
             <div
-              data-lane="text"
-              className="relative border-b border-border/60 bg-card/20"
-              style={{ order: 1 + laneIndex("text"), height: laneHeightPx }}
+              ref={laneRef}
+              data-testid="timeline-lane"
+              onPointerMove={moveDrag}
+              onPointerUp={endDrag}
+              onPointerCancel={endDrag}
+              onPointerDownCapture={(e) => {
+                const laneEl = (e.target as HTMLElement).closest<HTMLElement>("[data-lane]");
+                if (laneEl?.dataset.lane) setSplitLane(laneEl.dataset.lane as SplitLane);
+              }}
+              onFocusCapture={(e) => {
+                const laneEl = (e.target as HTMLElement).closest<HTMLElement>("[data-lane]");
+                if (laneEl?.dataset.lane) setSplitLane(laneEl.dataset.lane as SplitLane);
+              }}
+              className="relative flex flex-col"
             >
-              {renderLaneHeader("text", "Text")}
-              {timeline.texts.map((overlay) => {
-                const left = overlay.startSec * pixelsPerSecond;
-                const width = Math.max(
-                  (overlay.endSec - overlay.startSec) * pixelsPerSecond,
-                  12,
-                );
-                return (
-                  <div
-                    key={overlay.id}
-                    role="button"
-                    tabIndex={disabled ? -1 : 0}
-                    aria-label={`Text overlay ${overlay.text || "untitled"}. Arrow keys move.`}
-                    aria-roledescription="movable text overlay"
-                    aria-disabled={disabled}
-                    onPointerDown={(e) =>
-                      beginDrag(e, {
-                        kind: "text-move",
-                        pointerId: e.pointerId,
-                        overlay,
-                        grabOffsetSec:
-                          timeAtClientX(e.clientX) - overlay.startSec,
-                      })
-                    }
-                    onKeyDown={(e) =>
-                      nudge(e, (delta) => {
-                        const duration = overlay.endSec - overlay.startSec;
-                        const start = Math.max(0, overlay.startSec + delta);
-                        onChange(
-                          {
-                            ...timeline,
-                            texts: timeline.texts.map((o) =>
-                              o.id === overlay.id
-                                ? { ...o, startSec: start, endSec: start + duration }
-                                : o,
-                            ),
-                          },
-                          { kind: "text", id: overlay.id },
-                        );
-                      })
-                    }
-                    className={cn(
-                      "absolute top-[18px] flex h-[18px] cursor-move touch-none select-none items-center overflow-hidden rounded bg-amber-400/80 px-3 text-[9px] font-medium text-amber-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      disabled && "cursor-not-allowed opacity-50",
-                    )}
-                    style={{ left, width, top: 18, height: clipHeightPx }}
-                  >
-                    <span className="pointer-events-none truncate">
-                      {overlay.text || "Text"}
-                    </span>
-                    {(["start", "end"] as const).map((edge) => (
-                      <span
-                        key={edge}
-                        role="slider"
-                        tabIndex={disabled ? -1 : 0}
-                        aria-label={`Resize text ${edge}`}
-                        aria-valuemin={0}
-                        aria-valuemax={Number(extent.toFixed(1))}
-                        aria-valuenow={Number(
-                          (edge === "start" ? overlay.startSec : overlay.endSec).toFixed(1),
-                        )}
-                        aria-disabled={disabled}
-                        onPointerDown={(e) =>
-                          beginDrag(e, {
-                            kind: edge === "start" ? "text-start" : "text-end",
-                            pointerId: e.pointerId,
-                            overlay,
-                            grabOffsetSec: 0,
-                          })
-                        }
-                        onKeyDown={(e) =>
-                          nudge(e, (delta) => {
-                            const next: TextOverlay =
-                              edge === "start"
-                                ? {
-                                    ...overlay,
-                                    startSec: clamp(
-                                      overlay.startSec + delta,
-                                      0,
-                                      overlay.endSec - MIN_CLIP_SECONDS,
-                                    ),
-                                  }
-                                : {
-                                    ...overlay,
-                                    endSec: Math.max(
-                                      overlay.startSec + MIN_CLIP_SECONDS,
-                                      overlay.endSec + delta,
-                                    ),
-                                  };
-                            onChange(
-                              {
-                                ...timeline,
-                                texts: timeline.texts.map((o) =>
-                                  o.id === overlay.id ? next : o,
-                                ),
-                              },
-                              { kind: "text", id: overlay.id },
-                            );
-                          })
-                        }
-                        className={cn(
-                          "absolute top-0 h-full w-2 cursor-ew-resize touch-none bg-amber-900/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          edge === "start" ? "left-0" : "right-0",
-                        )}
-                      />
-                    ))}
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Images track */}
-            <div
-              data-lane="image"
-              className="relative border-b border-border/60 bg-card/20"
-              style={{ order: 1 + laneIndex("image"), height: laneHeightPx }}
-            >
-              {renderLaneHeader("image", "Images")}
-              {(timeline.images ?? []).map((clip) => {
-                const left = clip.startSec * pixelsPerSecond;
-                const width = Math.max(clip.durationSec * pixelsPerSecond, 12);
-                return (
-                  <div
-                    key={clip.id}
-                    role="button"
-                    tabIndex={disabled ? -1 : 0}
-                    aria-label={`Image clip ${clip.file.name}. Arrow keys move.`}
-                    aria-roledescription="movable image clip"
-                    aria-disabled={disabled}
-                    onPointerDown={(e) =>
-                      beginDrag(e, {
-                        kind: "image-move",
-                        pointerId: e.pointerId,
-                        clip,
-                        grabOffsetSec: timeAtClientX(e.clientX) - clip.startSec,
-                      })
-                    }
-                    onKeyDown={(e) =>
-                      nudge(e, (delta) => {
-                        const start = Math.max(0, clip.startSec + delta);
-                        onChange(
-                          {
-                            ...timeline,
-                            images: (timeline.images ?? []).map((c) =>
-                              c.id === clip.id ? { ...c, startSec: start } : c,
-                            ),
-                          },
-                          { kind: "image", id: clip.id },
-                        );
-                      })
-                    }
-                    className={cn(
-                      "absolute top-[18px] flex h-[18px] cursor-move touch-none select-none items-center overflow-hidden rounded bg-sky-400/80 px-3 text-[9px] font-medium text-sky-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      disabled && "cursor-not-allowed opacity-50",
-                    )}
-                    style={{ left, width, top: 18, height: clipHeightPx }}
-                  >
-                    <span className="pointer-events-none truncate">
-                      {clip.file.name}
-                    </span>
-                    {(["start", "end"] as const).map((edge) => (
-                      <span
-                        key={edge}
-                        role="slider"
-                        tabIndex={disabled ? -1 : 0}
-                        aria-label={`Resize image ${edge}`}
-                        aria-valuemin={0}
-                        aria-valuemax={Number(extent.toFixed(1))}
-                        aria-valuenow={Number(
-                          (edge === "start"
-                            ? clip.startSec
-                            : clip.startSec + clip.durationSec
-                          ).toFixed(1),
-                        )}
-                        aria-disabled={disabled}
-                        onPointerDown={(e) =>
-                          beginDrag(e, {
-                            kind: edge === "start" ? "image-start" : "image-end",
-                            pointerId: e.pointerId,
-                            clip,
-                            grabOffsetSec: 0,
-                          })
-                        }
-                        onKeyDown={(e) =>
-                          nudge(e, (delta) => {
-                            const next: ImageClip =
-                              edge === "start"
-                                ? {
-                                    ...clip,
-                                    startSec: clamp(
-                                      clip.startSec + delta,
-                                      0,
-                                      clip.startSec +
-                                        clip.durationSec -
-                                        MIN_CLIP_SECONDS,
-                                    ),
-                                    durationSec: Math.max(
-                                      MIN_CLIP_SECONDS,
-                                      clip.durationSec - delta,
-                                    ),
-                                  }
-                                : {
-                                    ...clip,
-                                    durationSec: Math.max(
-                                      MIN_CLIP_SECONDS,
-                                      clip.durationSec + delta,
-                                    ),
-                                  };
-                            onChange(
-                              {
-                                ...timeline,
-                                images: (timeline.images ?? []).map((c) =>
-                                  c.id === clip.id ? next : c,
-                                ),
-                              },
-                              { kind: "image", id: clip.id },
-                            );
-                          })
-                        }
-                        className={cn(
-                          "absolute top-0 h-full w-2 cursor-ew-resize touch-none bg-sky-900/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          edge === "start" ? "left-0" : "right-0",
-                        )}
-                      />
-                    ))}
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Avatar track: placed clips like B-roll — drag to move along
-                the timeline, edge handles trim the source, Split breaks the
-                clip at the playhead, and gaps hide the avatar. */}
-            {avatarUrl ? (
+              {/* A-roll segments laid end-to-end in playback (compacted
+                  timeline) order. Removed source simply does not appear; each
+                  segment's edges drag its own source bounds. */}
               <div
-                data-lane="avatar"
-                className={cn(
-                  "relative bg-card/20",
-                  hoverLane === "avatar" && "bg-primary/10 ring-2 ring-inset ring-primary/60",
-                )}
-                style={{ order: 1 + laneIndex("avatar"), height: laneHeightPx }}
+                data-lane="aRoll"
+                className="relative border-b border-border/60 bg-background/60"
+                style={{ order: 0, height: laneHeightPx }}
               >
-                {renderLaneHeader("avatar", "Avatar")}
-                {avatarClips.map((clip) => {
+                {displaySegments.map((segment, index) => {
+                  const left = segmentLayouts[index].left;
+                  const width = Math.max(
+                    segmentLayouts[index].length * pixelsPerSecond,
+                    24,
+                  );
+                  const label = `Segment ${index + 1}`;
+                  return (
+                    <div
+                      key={segment.id}
+                      data-testid={`a-roll-segment-${segment.id}`}
+                      role="group"
+                      aria-label={label}
+                      title="Drag to reorder this segment"
+                      onPointerDown={(e) => {
+                        const canonicalLayouts = computeSegmentLayouts(segments, pixelsPerSecond);
+                        const canonicalIndex = segments.findIndex((s) => s.id === segment.id);
+                        const startSec = canonicalLayouts[canonicalIndex].left / pixelsPerSecond;
+                        beginDrag(e, {
+                          kind: "segment-move",
+                          pointerId: e.pointerId,
+                          id: segment.id,
+                          grabOffsetSec: timeAtClientX(e.clientX) - startSec,
+                          originalIndex: canonicalIndex,
+                          previewIndex: canonicalIndex,
+                          snapshot: segments.map((s, i) => ({
+                            id: s.id,
+                            startSec: s.startSec,
+                            endSec: s.endSec,
+                            timelineStartSec: canonicalLayouts[i].left / pixelsPerSecond,
+                            timelineEndSec:
+                              canonicalLayouts[i].left / pixelsPerSecond +
+                              canonicalLayouts[i].length,
+                          })),
+                        });
+                      }}
+                      data-selected={
+                        selected?.kind === "aRoll" &&
+                        (!selected.id || selected.id === segment.id)
+                          ? "true"
+                          : undefined
+                      }
+                      className={cn(
+                        "absolute z-10 flex cursor-move touch-none items-center gap-0.5 rounded-md border border-track-aroll-border bg-track-aroll-bg px-2.5 text-track-aroll-fg shadow-[inset_3px_0_0_var(--track-aroll-accent)]",
+                        selected?.kind === "aRoll" &&
+                          (!selected.id || selected.id === segment.id) &&
+                          "ring-2 ring-brand ring-offset-1 ring-offset-background",
+                      )}
+                      style={{ left, width, top: clipTopPx, height: clipHeightPx }}
+                    >
+                      {(["start", "end"] as const).map((edge) => (
+                        <span
+                          key={edge}
+                          role="slider"
+                          tabIndex={disabled ? -1 : 0}
+                          aria-label={`Trim segment ${index + 1} ${edge}`}
+                          aria-valuemin={0}
+                          aria-valuemax={Number(aRollDuration.toFixed(1))}
+                          aria-valuenow={Number(
+                            (edge === "start"
+                              ? segment.startSec
+                              : segment.endSec
+                            ).toFixed(1),
+                          )}
+                          aria-disabled={disabled}
+                          onPointerDown={(e) =>
+                            beginDrag(e, {
+                              kind:
+                                edge === "start"
+                                  ? "segment-start"
+                                  : "segment-end",
+                              pointerId: e.pointerId,
+                              id: segment.id,
+                              originTime: timeAtClientX(e.clientX),
+                              originalStartSec: segment.startSec,
+                              originalEndSec: segment.endSec,
+                            })
+                          }
+                          onKeyDown={(e) =>
+                            nudge(e, (delta) => {
+                              const nextAroll =
+                                edge === "start"
+                                  ? adjustSegmentStart(
+                                      timeline.aRoll,
+                                      segment.id,
+                                      segment.startSec + delta,
+                                      aRollDuration,
+                                    )
+                                  : adjustSegmentEnd(
+                                      timeline.aRoll,
+                                      segment.id,
+                                      segment.endSec + delta,
+                                      aRollDuration,
+                                    );
+                              onChange(
+                                { ...timeline, aRoll: nextAroll },
+                                { kind: "aRoll", which: edge, id: segment.id },
+                              );
+                            })
+                          }
+                          className={cn(
+                            "absolute top-0 flex h-full w-2 cursor-ew-resize touch-none items-center justify-center bg-track-aroll-accent/70 hover:bg-track-aroll-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            edge === "start" ? "left-0 rounded-l-[5px]" : "right-0 rounded-r-[5px]",
+                            disabled && "cursor-not-allowed opacity-50",
+                          )}
+                        >
+                          <span aria-hidden="true" className="h-2.5 w-px rounded-full bg-white/80" />
+                        </span>
+                      ))}
+                      {index > 0 ? (
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          className="size-5 shrink-0 hover:bg-background/60"
+                          disabled={disabled}
+                          aria-label={`Move segment ${segment.id} left`}
+                          title="Move earlier"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={() =>
+                            onChange(
+                              {
+                                ...timeline,
+                                aRoll: moveSegment(timeline.aRoll, segment.id, index - 1, aRollDuration),
+                              },
+                            )
+                          }
+                        >
+                          <ArrowLeft aria-hidden="true" />
+                        </Button>
+                      ) : null}
+                      {index < segments.length - 1 ? (
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          className="size-5 shrink-0 hover:bg-background/60"
+                          disabled={disabled}
+                          aria-label={`Move segment ${segment.id} right`}
+                          title="Move later"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={() =>
+                            onChange(
+                              {
+                                ...timeline,
+                                aRoll: moveSegment(timeline.aRoll, segment.id, index + 1, aRollDuration),
+                              },
+                            )
+                          }
+                        >
+                          <ArrowRight aria-hidden="true" />
+                        </Button>
+                      ) : null}
+                      {segments.length > 1 ? (
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          className="size-5 shrink-0 hover:bg-background/60"
+                          disabled={disabled}
+                          aria-label={`Delete segment ${segment.id}`}
+                          title="Remove this segment"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={() =>
+                            onChange(
+                              {
+                                ...timeline,
+                                aRoll: removeSegment(timeline.aRoll, segment.id, aRollDuration),
+                              },
+                            )
+                          }
+                        >
+                          <Trash2 aria-hidden="true" />
+                        </Button>
+                      ) : null}
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        className="size-5 shrink-0 hover:bg-background/60"
+                        disabled={disabled}
+                        aria-label={
+                          segment.muted
+                            ? `Unmute segment ${index + 1}`
+                            : `Mute segment ${index + 1}`
+                        }
+                        title={
+                          segment.muted
+                            ? "Unmute this segment"
+                            : "Mute only this segment"
+                        }
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={() =>
+                          onChange({
+                            ...timeline,
+                            aRoll: {
+                              ...timeline.aRoll,
+                              trim: null,
+                              segments: segments.map((s) => {
+                                if (s.id !== segment.id) return s;
+                                if (s.muted) {
+                                  const { muted: _muted, ...rest } = s;
+                                  return rest;
+                                }
+                                return { ...s, muted: true };
+                              }),
+                            },
+                          })
+                        }
+                      >
+                        {segment.muted ? (
+                          <VolumeX aria-hidden="true" />
+                        ) : (
+                          <Volume2 aria-hidden="true" />
+                        )}
+                      </Button>
+                      {segments.length > 1 && width >= 110 ? (
+                        <span className="pointer-events-none ml-1 truncate text-[11px] font-medium">
+                          {label}
+                        </span>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* B-roll track */}
+              <div
+                data-lane="broll"
+                className={cn(
+                  "relative border-b border-border/60 bg-background/40",
+                  hoverLane === "broll" && "bg-brand/10 ring-2 ring-inset ring-brand/60",
+                )}
+                style={{ order: 1 + laneIndex("broll"), height: laneHeightPx }}
+              >
+                {timeline.bRoll.map((clip) => {
                   const left = clip.timelineStartSec * pixelsPerSecond;
-                  const width = Math.max(clip.durationSec * pixelsPerSecond, 12);
+                  const width = Math.max(clip.durationSec * pixelsPerSecond, 24);
+                  const isSelected = selected?.kind === "bRoll" && selected.id === clip.id;
                   return (
                     <div
                       key={clip.id}
                       role="button"
                       tabIndex={disabled ? -1 : 0}
-                      aria-label={`Avatar clip starting at ${clip.timelineStartSec.toFixed(1)} seconds. Arrow keys move.`}
-                      aria-roledescription="movable avatar clip"
+                      data-selected={isSelected ? "true" : undefined}
+                      aria-label={`B-roll clip ${clip.file.name}. Arrow keys move.`}
+                      aria-roledescription="movable B-roll clip"
                       aria-disabled={disabled}
                       onPointerDown={(e) =>
                         beginDrag(e, {
-                          kind: "avatar-move",
+                          kind: "broll-move",
                           pointerId: e.pointerId,
                           clip,
                           grabOffsetSec:
@@ -1833,108 +1596,28 @@ export function VideoTimeline({
                           onChange(
                             {
                               ...timeline,
-                              avatarClips: avatarClips.map((c) =>
+                              bRoll: timeline.bRoll.map((c) =>
                                 c.id === clip.id ? { ...c, timelineStartSec: start } : c,
                               ),
                             },
-                            { kind: "avatar", id: clip.id },
+                            { kind: "bRoll", id: clip.id },
                           );
                         })
                       }
                       className={cn(
-                        "absolute top-[18px] flex h-[18px] cursor-move touch-none select-none items-center overflow-hidden rounded bg-violet-400/70 px-3 text-[9px] font-medium text-violet-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        "absolute flex cursor-move touch-none select-none items-center rounded-md border border-track-broll-border bg-track-broll-bg pl-3 pr-10 text-[11px] font-medium text-track-broll-fg shadow-[inset_3px_0_0_var(--track-broll-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        isSelected && "z-10 ring-2 ring-brand ring-offset-1 ring-offset-background",
                         disabled && "cursor-not-allowed opacity-50",
                       )}
-                      style={{ left, width, top: 18, height: clipHeightPx }}
+                      style={{ left, width, top: clipTopPx, height: clipHeightPx }}
                     >
-                      <span className="pointer-events-none truncate">
-                        Talking avatar
-                      </span>
-                      {(["start", "end"] as const).map((edge) => (
-                        <span
-                          key={edge}
-                          role="slider"
-                          tabIndex={disabled ? -1 : 0}
-                          aria-label={`Trim avatar clip at ${clip.timelineStartSec.toFixed(1)}s ${edge}`}
-                          aria-valuemin={0}
-                          aria-valuemax={Number(avatarSourceDuration.toFixed(1))}
-                          aria-valuenow={Number(
-                            (edge === "start"
-                              ? clip.sourceStartSec
-                              : clip.sourceStartSec + clip.durationSec
-                            ).toFixed(1),
-                          )}
-                          aria-disabled={disabled}
-                          onPointerDown={(e) =>
-                            beginDrag(e, {
-                              kind: edge === "start" ? "avatar-start" : "avatar-end",
-                              pointerId: e.pointerId,
-                              clip,
-                              grabOffsetSec: 0,
-                            })
-                          }
-                          onKeyDown={(e) =>
-                            nudge(e, (delta) => {
-                              let next: AvatarClip;
-                              if (edge === "start") {
-                                const start = clamp(
-                                  clip.timelineStartSec + delta,
-                                  0,
-                                  clip.timelineStartSec + clip.durationSec - MIN_CLIP_SECONDS,
-                                );
-                                const sourceDelta = start - clip.timelineStartSec;
-                                const sourceStartSec = clamp(
-                                  clip.sourceStartSec + sourceDelta,
-                                  0,
-                                  Math.max(0, avatarSourceDuration - MIN_CLIP_SECONDS),
-                                );
-                                next = {
-                                  ...clip,
-                                  timelineStartSec: start,
-                                  sourceStartSec,
-                                  durationSec: Math.max(
-                                    MIN_CLIP_SECONDS,
-                                    clip.durationSec - (sourceStartSec - clip.sourceStartSec),
-                                  ),
-                                };
-                              } else {
-                                next = {
-                                  ...clip,
-                                  durationSec: Math.min(
-                                    Math.max(
-                                      MIN_CLIP_SECONDS,
-                                      clip.durationSec + delta,
-                                    ),
-                                    Math.max(
-                                      MIN_CLIP_SECONDS,
-                                      avatarSourceDuration - clip.sourceStartSec,
-                                    ),
-                                  ),
-                                };
-                              }
-                              onChange(
-                                {
-                                  ...timeline,
-                                  avatarClips: avatarClips.map((c) =>
-                                    c.id === clip.id ? next : c,
-                                  ),
-                                },
-                                { kind: "avatar", id: clip.id },
-                              );
-                            })
-                          }
-                          className={cn(
-                            "absolute top-0 h-full w-2 cursor-ew-resize touch-none bg-violet-900/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                            edge === "start" ? "left-0" : "right-0",
-                          )}
-                        />
-                      ))}
+                      <span className="pointer-events-none truncate">{clip.file.name}</span>
                       <button
                         type="button"
                         aria-label={
                           clip.muted
-                            ? `Unmute avatar clip at ${clip.timelineStartSec.toFixed(1)} seconds`
-                            : `Mute avatar clip at ${clip.timelineStartSec.toFixed(1)} seconds`
+                            ? `Unmute B-roll clip ${clip.file.name}`
+                            : `Mute B-roll clip ${clip.file.name}`
                         }
                         title={clip.muted ? "Unmute this clip" : "Mute only this clip"}
                         disabled={disabled}
@@ -1943,7 +1626,7 @@ export function VideoTimeline({
                           onChange(
                             {
                               ...timeline,
-                              avatarClips: avatarClips.map((c) => {
+                              bRoll: timeline.bRoll.map((c) => {
                                 if (c.id !== clip.id) return c;
                                 if (c.muted) {
                                   const { muted: _muted, ...rest } = c;
@@ -1952,38 +1635,530 @@ export function VideoTimeline({
                                 return { ...c, muted: true };
                               }),
                             },
-                            { kind: "avatar", id: clip.id },
+                            { kind: "bRoll", id: clip.id },
                           )
                         }
-                        className="absolute right-[18px] top-1/2 grid size-3.5 -translate-y-1/2 cursor-pointer place-items-center rounded-full bg-violet-950/40 text-violet-100 hover:bg-violet-950/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                        className="absolute right-2.5 top-1/2 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded text-track-broll-fg/80 hover:bg-track-broll-accent/15 hover:text-track-broll-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         {clip.muted ? (
-                          <VolumeX aria-hidden="true" className="size-2.5" />
+                          <VolumeX aria-hidden="true" className="size-3" />
                         ) : (
-                          <Volume2 aria-hidden="true" className="size-2.5" />
+                          <Volume2 aria-hidden="true" className="size-3" />
                         )}
                       </button>
-                      <button
-                        type="button"
-                        aria-label={`Delete avatar clip at ${clip.timelineStartSec.toFixed(1)} seconds`}
-                        title="Delete this avatar clip"
-                        disabled={disabled}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={() =>
-                          onChange({
-                            ...timeline,
-                            avatarClips: avatarClips.filter((c) => c.id !== clip.id),
-                          })
-                        }
-                        className="absolute right-0.5 top-1/2 grid size-3.5 -translate-y-1/2 cursor-pointer place-items-center rounded-full bg-violet-950/40 text-violet-100 hover:bg-violet-950/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        <Trash2 aria-hidden="true" className="size-2.5" />
-                      </button>
+                      {(["start", "end"] as const).map((edge) => (
+                        <span
+                          key={edge}
+                          role="slider"
+                          tabIndex={disabled ? -1 : 0}
+                          aria-label={`Resize B-roll ${edge}`}
+                          aria-valuemin={0}
+                          aria-valuemax={Number(extent.toFixed(1))}
+                          aria-valuenow={Number(
+                            (edge === "start"
+                              ? clip.timelineStartSec
+                              : clip.timelineStartSec + clip.durationSec
+                            ).toFixed(1),
+                          )}
+                          aria-disabled={disabled}
+                          onPointerDown={(e) =>
+                            beginDrag(e, {
+                              kind: edge === "start" ? "broll-start" : "broll-end",
+                              pointerId: e.pointerId,
+                              clip,
+                              grabOffsetSec: 0,
+                            })
+                          }
+                          onKeyDown={(e) =>
+                            nudge(e, (delta) => {
+                              let next: BRollClip;
+                              if (edge === "start") {
+                                const start = clamp(
+                                  clip.timelineStartSec + delta,
+                                  0,
+                                  clip.timelineStartSec + clip.durationSec - MIN_CLIP_SECONDS,
+                                );
+                                next = {
+                                  ...clip,
+                                  timelineStartSec: start,
+                                  sourceStartSec: Math.max(
+                                    0,
+                                    clip.sourceStartSec + (start - clip.timelineStartSec),
+                                  ),
+                                  durationSec: clip.durationSec - (start - clip.timelineStartSec),
+                                };
+                              } else {
+                                next = {
+                                  ...clip,
+                                  durationSec: Math.max(
+                                    MIN_CLIP_SECONDS,
+                                    clip.durationSec + delta,
+                                  ),
+                                };
+                              }
+                              onChange(
+                                {
+                                  ...timeline,
+                                  bRoll: timeline.bRoll.map((c) =>
+                                    c.id === clip.id ? next : c,
+                                  ),
+                                },
+                                { kind: "bRoll", id: clip.id },
+                              );
+                            })
+                          }
+                          className={cn(
+                            "absolute top-0 flex h-full w-2 cursor-ew-resize touch-none items-center justify-center bg-track-broll-accent/60 hover:bg-track-broll-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            edge === "start" ? "left-0 rounded-l-[5px]" : "right-0 rounded-r-[5px]",
+                          )}
+                        >
+                          <span aria-hidden="true" className="h-2.5 w-px rounded-full bg-white/85" />
+                        </span>
+                      ))}
                     </div>
                   );
                 })}
               </div>
-            ) : null}
+
+              {/* Text track */}
+              <div
+                data-lane="text"
+                className="relative border-b border-border/60 bg-background/40"
+                style={{ order: 1 + laneIndex("text"), height: laneHeightPx }}
+              >
+                {timeline.texts.map((overlay) => {
+                  const left = overlay.startSec * pixelsPerSecond;
+                  const width = Math.max(
+                    (overlay.endSec - overlay.startSec) * pixelsPerSecond,
+                    24,
+                  );
+                  const isSelected = selected?.kind === "text" && selected.id === overlay.id;
+                  return (
+                    <div
+                      key={overlay.id}
+                      role="button"
+                      tabIndex={disabled ? -1 : 0}
+                      data-selected={isSelected ? "true" : undefined}
+                      aria-label={`Text overlay ${overlay.text || "untitled"}. Arrow keys move.`}
+                      aria-roledescription="movable text overlay"
+                      aria-disabled={disabled}
+                      onPointerDown={(e) =>
+                        beginDrag(e, {
+                          kind: "text-move",
+                          pointerId: e.pointerId,
+                          overlay,
+                          grabOffsetSec:
+                            timeAtClientX(e.clientX) - overlay.startSec,
+                        })
+                      }
+                      onKeyDown={(e) =>
+                        nudge(e, (delta) => {
+                          const duration = overlay.endSec - overlay.startSec;
+                          const start = Math.max(0, overlay.startSec + delta);
+                          onChange(
+                            {
+                              ...timeline,
+                              texts: timeline.texts.map((o) =>
+                                o.id === overlay.id
+                                  ? { ...o, startSec: start, endSec: start + duration }
+                                  : o,
+                              ),
+                            },
+                            { kind: "text", id: overlay.id },
+                          );
+                        })
+                      }
+                      className={cn(
+                        "absolute flex cursor-move touch-none select-none items-center rounded-md border border-track-text-border bg-track-text-bg px-3 text-[11px] font-medium text-track-text-fg shadow-[inset_3px_0_0_var(--track-text-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        isSelected && "z-10 ring-2 ring-brand ring-offset-1 ring-offset-background",
+                        disabled && "cursor-not-allowed opacity-50",
+                      )}
+                      style={{ left, width, top: clipTopPx, height: clipHeightPx }}
+                    >
+                      <span className="pointer-events-none truncate">
+                        {overlay.text || "Text"}
+                      </span>
+                      {(["start", "end"] as const).map((edge) => (
+                        <span
+                          key={edge}
+                          role="slider"
+                          tabIndex={disabled ? -1 : 0}
+                          aria-label={`Resize text ${edge}`}
+                          aria-valuemin={0}
+                          aria-valuemax={Number(extent.toFixed(1))}
+                          aria-valuenow={Number(
+                            (edge === "start" ? overlay.startSec : overlay.endSec).toFixed(1),
+                          )}
+                          aria-disabled={disabled}
+                          onPointerDown={(e) =>
+                            beginDrag(e, {
+                              kind: edge === "start" ? "text-start" : "text-end",
+                              pointerId: e.pointerId,
+                              overlay,
+                              grabOffsetSec: 0,
+                            })
+                          }
+                          onKeyDown={(e) =>
+                            nudge(e, (delta) => {
+                              const next: TextOverlay =
+                                edge === "start"
+                                  ? {
+                                      ...overlay,
+                                      startSec: clamp(
+                                        overlay.startSec + delta,
+                                        0,
+                                        overlay.endSec - MIN_CLIP_SECONDS,
+                                      ),
+                                    }
+                                  : {
+                                      ...overlay,
+                                      endSec: Math.max(
+                                        overlay.startSec + MIN_CLIP_SECONDS,
+                                        overlay.endSec + delta,
+                                      ),
+                                    };
+                              onChange(
+                                {
+                                  ...timeline,
+                                  texts: timeline.texts.map((o) =>
+                                    o.id === overlay.id ? next : o,
+                                  ),
+                                },
+                                { kind: "text", id: overlay.id },
+                              );
+                            })
+                          }
+                          className={cn(
+                            "absolute top-0 flex h-full w-2 cursor-ew-resize touch-none items-center justify-center bg-track-text-accent/60 hover:bg-track-text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            edge === "start" ? "left-0 rounded-l-[5px]" : "right-0 rounded-r-[5px]",
+                          )}
+                        >
+                          <span aria-hidden="true" className="h-2.5 w-px rounded-full bg-white/85" />
+                        </span>
+                      ))}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Images track */}
+              <div
+                data-lane="image"
+                className="relative border-b border-border/60 bg-background/40"
+                style={{ order: 1 + laneIndex("image"), height: laneHeightPx }}
+              >
+                {(timeline.images ?? []).map((clip) => {
+                  const left = clip.startSec * pixelsPerSecond;
+                  const width = Math.max(clip.durationSec * pixelsPerSecond, 24);
+                  const isSelected = selected?.kind === "image" && selected.id === clip.id;
+                  return (
+                    <div
+                      key={clip.id}
+                      role="button"
+                      tabIndex={disabled ? -1 : 0}
+                      data-selected={isSelected ? "true" : undefined}
+                      aria-label={`Image clip ${clip.file.name}. Arrow keys move.`}
+                      aria-roledescription="movable image clip"
+                      aria-disabled={disabled}
+                      onPointerDown={(e) =>
+                        beginDrag(e, {
+                          kind: "image-move",
+                          pointerId: e.pointerId,
+                          clip,
+                          grabOffsetSec: timeAtClientX(e.clientX) - clip.startSec,
+                        })
+                      }
+                      onKeyDown={(e) =>
+                        nudge(e, (delta) => {
+                          const start = Math.max(0, clip.startSec + delta);
+                          onChange(
+                            {
+                              ...timeline,
+                              images: (timeline.images ?? []).map((c) =>
+                                c.id === clip.id ? { ...c, startSec: start } : c,
+                              ),
+                            },
+                            { kind: "image", id: clip.id },
+                          );
+                        })
+                      }
+                      className={cn(
+                        "absolute flex cursor-move touch-none select-none items-center rounded-md border border-track-image-border bg-track-image-bg px-3 text-[11px] font-medium text-track-image-fg shadow-[inset_3px_0_0_var(--track-image-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        isSelected && "z-10 ring-2 ring-brand ring-offset-1 ring-offset-background",
+                        disabled && "cursor-not-allowed opacity-50",
+                      )}
+                      style={{ left, width, top: clipTopPx, height: clipHeightPx }}
+                    >
+                      <span className="pointer-events-none truncate">
+                        {clip.file.name}
+                      </span>
+                      {(["start", "end"] as const).map((edge) => (
+                        <span
+                          key={edge}
+                          role="slider"
+                          tabIndex={disabled ? -1 : 0}
+                          aria-label={`Resize image ${edge}`}
+                          aria-valuemin={0}
+                          aria-valuemax={Number(extent.toFixed(1))}
+                          aria-valuenow={Number(
+                            (edge === "start"
+                              ? clip.startSec
+                              : clip.startSec + clip.durationSec
+                            ).toFixed(1),
+                          )}
+                          aria-disabled={disabled}
+                          onPointerDown={(e) =>
+                            beginDrag(e, {
+                              kind: edge === "start" ? "image-start" : "image-end",
+                              pointerId: e.pointerId,
+                              clip,
+                              grabOffsetSec: 0,
+                            })
+                          }
+                          onKeyDown={(e) =>
+                            nudge(e, (delta) => {
+                              const next: ImageClip =
+                                edge === "start"
+                                  ? {
+                                      ...clip,
+                                      startSec: clamp(
+                                        clip.startSec + delta,
+                                        0,
+                                        clip.startSec +
+                                          clip.durationSec -
+                                          MIN_CLIP_SECONDS,
+                                      ),
+                                      durationSec: Math.max(
+                                        MIN_CLIP_SECONDS,
+                                        clip.durationSec - delta,
+                                      ),
+                                    }
+                                  : {
+                                      ...clip,
+                                      durationSec: Math.max(
+                                        MIN_CLIP_SECONDS,
+                                        clip.durationSec + delta,
+                                      ),
+                                    };
+                              onChange(
+                                {
+                                  ...timeline,
+                                  images: (timeline.images ?? []).map((c) =>
+                                    c.id === clip.id ? next : c,
+                                  ),
+                                },
+                                { kind: "image", id: clip.id },
+                              );
+                            })
+                          }
+                          className={cn(
+                            "absolute top-0 flex h-full w-2 cursor-ew-resize touch-none items-center justify-center bg-track-image-accent/60 hover:bg-track-image-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            edge === "start" ? "left-0 rounded-l-[5px]" : "right-0 rounded-r-[5px]",
+                          )}
+                        >
+                          <span aria-hidden="true" className="h-2.5 w-px rounded-full bg-white/85" />
+                        </span>
+                      ))}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Avatar track: placed clips like B-roll — drag to move along
+                  the timeline, edge handles trim the source, Split breaks the
+                  clip at the playhead, and gaps hide the avatar. */}
+              {avatarUrl ? (
+                <div
+                  data-lane="avatar"
+                  className={cn(
+                    "relative bg-background/40",
+                    hoverLane === "avatar" && "bg-brand/10 ring-2 ring-inset ring-brand/60",
+                  )}
+                  style={{ order: 1 + laneIndex("avatar"), height: laneHeightPx }}
+                >
+                  {avatarClips.map((clip) => {
+                    const left = clip.timelineStartSec * pixelsPerSecond;
+                    const width = Math.max(clip.durationSec * pixelsPerSecond, 24);
+                    const isSelected = selected?.kind === "avatar" && selected.id === clip.id;
+                    return (
+                      <div
+                        key={clip.id}
+                        role="button"
+                        tabIndex={disabled ? -1 : 0}
+                        data-selected={isSelected ? "true" : undefined}
+                        aria-label={`Avatar clip starting at ${clip.timelineStartSec.toFixed(1)} seconds. Arrow keys move.`}
+                        aria-roledescription="movable avatar clip"
+                        aria-disabled={disabled}
+                        onPointerDown={(e) =>
+                          beginDrag(e, {
+                            kind: "avatar-move",
+                            pointerId: e.pointerId,
+                            clip,
+                            grabOffsetSec:
+                              timeAtClientX(e.clientX) - clip.timelineStartSec,
+                          })
+                        }
+                        onKeyDown={(e) =>
+                          nudge(e, (delta) => {
+                            const start = Math.max(0, clip.timelineStartSec + delta);
+                            onChange(
+                              {
+                                ...timeline,
+                                avatarClips: avatarClips.map((c) =>
+                                  c.id === clip.id ? { ...c, timelineStartSec: start } : c,
+                                ),
+                              },
+                              { kind: "avatar", id: clip.id },
+                            );
+                          })
+                        }
+                        className={cn(
+                          "absolute flex cursor-move touch-none select-none items-center rounded-md border border-track-avatar-border bg-track-avatar-bg pl-3 pr-16 text-[11px] font-medium text-track-avatar-fg shadow-[inset_3px_0_0_var(--track-avatar-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          isSelected && "z-10 ring-2 ring-brand ring-offset-1 ring-offset-background",
+                          disabled && "cursor-not-allowed opacity-50",
+                        )}
+                        style={{ left, width, top: clipTopPx, height: clipHeightPx }}
+                      >
+                        <span className="pointer-events-none truncate">
+                          Talking avatar
+                        </span>
+                        {(["start", "end"] as const).map((edge) => (
+                          <span
+                            key={edge}
+                            role="slider"
+                            tabIndex={disabled ? -1 : 0}
+                            aria-label={`Trim avatar clip at ${clip.timelineStartSec.toFixed(1)}s ${edge}`}
+                            aria-valuemin={0}
+                            aria-valuemax={Number(avatarSourceDuration.toFixed(1))}
+                            aria-valuenow={Number(
+                              (edge === "start"
+                                ? clip.sourceStartSec
+                                : clip.sourceStartSec + clip.durationSec
+                              ).toFixed(1),
+                            )}
+                            aria-disabled={disabled}
+                            onPointerDown={(e) =>
+                              beginDrag(e, {
+                                kind: edge === "start" ? "avatar-start" : "avatar-end",
+                                pointerId: e.pointerId,
+                                clip,
+                                grabOffsetSec: 0,
+                              })
+                            }
+                            onKeyDown={(e) =>
+                              nudge(e, (delta) => {
+                                let next: AvatarClip;
+                                if (edge === "start") {
+                                  const start = clamp(
+                                    clip.timelineStartSec + delta,
+                                    0,
+                                    clip.timelineStartSec + clip.durationSec - MIN_CLIP_SECONDS,
+                                  );
+                                  const sourceDelta = start - clip.timelineStartSec;
+                                  const sourceStartSec = clamp(
+                                    clip.sourceStartSec + sourceDelta,
+                                    0,
+                                    Math.max(0, avatarSourceDuration - MIN_CLIP_SECONDS),
+                                  );
+                                  next = {
+                                    ...clip,
+                                    timelineStartSec: start,
+                                    sourceStartSec,
+                                    durationSec: Math.max(
+                                      MIN_CLIP_SECONDS,
+                                      clip.durationSec - (sourceStartSec - clip.sourceStartSec),
+                                    ),
+                                  };
+                                } else {
+                                  next = {
+                                    ...clip,
+                                    durationSec: Math.min(
+                                      Math.max(
+                                        MIN_CLIP_SECONDS,
+                                        clip.durationSec + delta,
+                                      ),
+                                      Math.max(
+                                        MIN_CLIP_SECONDS,
+                                        avatarSourceDuration - clip.sourceStartSec,
+                                      ),
+                                    ),
+                                  };
+                                }
+                                onChange(
+                                  {
+                                    ...timeline,
+                                    avatarClips: avatarClips.map((c) =>
+                                      c.id === clip.id ? next : c,
+                                    ),
+                                  },
+                                  { kind: "avatar", id: clip.id },
+                                );
+                              })
+                            }
+                            className={cn(
+                              "absolute top-0 flex h-full w-2 cursor-ew-resize touch-none items-center justify-center bg-track-avatar-accent/60 hover:bg-track-avatar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                              edge === "start" ? "left-0 rounded-l-[5px]" : "right-0 rounded-r-[5px]",
+                            )}
+                          >
+                            <span aria-hidden="true" className="h-2.5 w-px rounded-full bg-white/85" />
+                          </span>
+                        ))}
+                        <button
+                          type="button"
+                          aria-label={
+                            clip.muted
+                              ? `Unmute avatar clip at ${clip.timelineStartSec.toFixed(1)} seconds`
+                              : `Mute avatar clip at ${clip.timelineStartSec.toFixed(1)} seconds`
+                          }
+                          title={clip.muted ? "Unmute this clip" : "Mute only this clip"}
+                          disabled={disabled}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={() =>
+                            onChange(
+                              {
+                                ...timeline,
+                                avatarClips: avatarClips.map((c) => {
+                                  if (c.id !== clip.id) return c;
+                                  if (c.muted) {
+                                    const { muted: _muted, ...rest } = c;
+                                    return rest;
+                                  }
+                                  return { ...c, muted: true };
+                                }),
+                              },
+                              { kind: "avatar", id: clip.id },
+                            )
+                          }
+                          className="absolute right-9 top-1/2 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded text-track-avatar-fg/80 hover:bg-track-avatar-accent/15 hover:text-track-avatar-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {clip.muted ? (
+                            <VolumeX aria-hidden="true" className="size-3" />
+                          ) : (
+                            <Volume2 aria-hidden="true" className="size-3" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Delete avatar clip at ${clip.timelineStartSec.toFixed(1)} seconds`}
+                          title="Delete this avatar clip"
+                          disabled={disabled}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={() =>
+                            onChange({
+                              ...timeline,
+                              avatarClips: avatarClips.filter((c) => c.id !== clip.id),
+                            })
+                          }
+                          className="absolute right-2.5 top-1/2 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded text-track-avatar-fg/80 hover:bg-track-avatar-accent/15 hover:text-track-avatar-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <Trash2 aria-hidden="true" className="size-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
           </div>
         </div>
       </div>

@@ -153,10 +153,12 @@ export function VideoPlacementLayer({
     }
   }
 
+  const isFullFrame = placement.width >= 1 && placement.height >= 1;
+
   return (
     <div
       ref={boxRef}
-      className={cn("group/placement absolute", (selected || dragging) && "outline outline-2 outline-primary")}
+      className={cn("group/placement absolute", (selected || dragging) && "outline outline-2 outline-brand")}
       style={{
         left: `${videoPlacementLeft(placement) * 100}%`,
         top: `${videoPlacementTop(placement) * 100}%`,
@@ -182,13 +184,24 @@ export function VideoPlacementLayer({
       >
         {children}
       </div>
+      {!isFullFrame ? (
+        <span
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none absolute left-1.5 top-1.5 rounded bg-brand/90 px-1.5 py-0.5 text-[11px] font-medium leading-none text-brand-foreground shadow-sm transition-opacity",
+            selected || dragging ? "opacity-100" : "opacity-0 group-hover/placement:opacity-100",
+          )}
+        >
+          {label === "avatar" ? "Avatar" : label}
+        </span>
+      ) : null}
       <button
         type="button"
         aria-label={`Resize ${label}`}
         disabled={disabled}
         onPointerDown={(event) => beginDrag(event, "resize")}
         className={cn(
-          "absolute bottom-0 right-0 z-20 grid size-8 touch-none place-items-center rounded-full border-2 border-white bg-primary text-primary-foreground shadow-md",
+          "absolute bottom-0 right-0 z-20 grid size-8 touch-none place-items-center rounded-full border-2 border-white bg-brand text-brand-foreground shadow-md transition-opacity",
           selected || dragging ? "opacity-100" : "opacity-0 group-hover/placement:opacity-100 focus-visible:opacity-100",
         )}
       >
