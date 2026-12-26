@@ -31,7 +31,7 @@ permissions: {}
 # is in use. Keep pending runs queued so new PRs do not replace them.
 concurrency:
   group: trusted-e2e-database
-  cancel-in-progress: false
+  cancel-in-progress: true
   queue: max
 
 env:
