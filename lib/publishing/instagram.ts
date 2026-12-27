@@ -24,26 +24,36 @@ export type InstagramAccountResolution =
       detail: string | null;
     };
 
+type ConnectionRow = {
+  page_id: string;
+  page_name: string;
+  access_token: string;
+  scopes: string | null;
+};
+
+type PageCandidateRow = {
+  page_id: string;
+  page_name: string;
+  access_token: string;
+};
+
 /**
- * Instagram has no connection table of its own — the business account hangs
- * off the connected Facebook Page, so resolution reads facebook_connections
- * and probes the Graph link. Callers surface `reason` as the composer gate.
+ * Instagram has no connection table of its own — the professional account
+ * hangs off any Facebook Page the workspace manages, so resolution reads the
+ * stored Facebook grant for scopes and probes every managed Page until one
+ * reports a linked Instagram account. Callers surface `reason` as the
+ * composer gate.
  */
 export async function resolveInstagramAccount(
   workspaceId: string
 ): Promise<InstagramAccountResolution> {
-  let rows: {
-    page_id: string;
-    page_name: string;
-    access_token: string;
-    scopes: string | null;
-  }[];
+  let rows: ConnectionRow[];
   try {
     rows = (await sql`
       SELECT page_id, page_name, access_token, scopes
       FROM facebook_connections
       WHERE workspace_id = ${workspaceId}
-    `) as unknown as typeof rows;
+    `) as unknown as ConnectionRow[];
   } catch {
     return { ok: false, reason: 'not_connected', detail: null };
   }
@@ -59,34 +69,76 @@ export async function resolveInstagramAccount(
     return { ok: false, reason: 'scope_missing', detail: missing.join(' + ') };
   }
 
-  let pageToken: string;
+  let candidates: PageCandidateRow[];
   try {
-    pageToken = decryptToken(row.access_token);
+    const managed = (await sql`
+      SELECT page_id, page_name, access_token
+      FROM facebook_pages
+      WHERE workspace_id = ${workspaceId}
+      ORDER BY is_primary DESC, page_name ASC
+    `) as unknown as PageCandidateRow[];
+    candidates = managed.length
+      ? managed
+      : [
+          {
+            page_id: row.page_id,
+            page_name: row.page_name,
+            access_token: row.access_token,
+          },
+        ];
   } catch {
-    return { ok: false, reason: 'not_connected', detail: 'stored token unreadable' };
+    // Fall back to the primary connection row when the look-aside table is
+    // unavailable; probing one Page still beats failing the gate outright.
+    candidates = [
+      {
+        page_id: row.page_id,
+        page_name: row.page_name,
+        access_token: row.access_token,
+      },
+    ];
   }
 
-  let account: InstagramAccount | null;
-  try {
-    account = await fetchInstagramAccount(row.page_id, pageToken);
-  } catch (error) {
-    return {
-      ok: false,
-      reason: 'probe_failed',
-      detail: error instanceof Error ? error.message : null,
-    };
+  const probeErrors: string[] = [];
+  for (const candidate of candidates) {
+    let pageToken: string;
+    try {
+      pageToken = decryptToken(candidate.access_token);
+    } catch {
+      probeErrors.push('stored token unreadable');
+      continue;
+    }
+
+    let account: InstagramAccount | null;
+    try {
+      account = await fetchInstagramAccount(candidate.page_id, pageToken);
+    } catch (error) {
+      probeErrors.push(
+        error instanceof Error ? error.message : 'Instagram probe failed'
+      );
+      continue;
+    }
+
+    if (account) {
+      return {
+        ok: true,
+        account,
+        accessToken: pageToken,
+        scopes,
+        pageId: candidate.page_id,
+      };
+    }
   }
 
-  if (!account) {
-    return {
-      ok: false,
-      reason: 'no_ig_account',
-      detail:
-        'Connect this Page to a professional Instagram account and try again.',
-    };
+  if (probeErrors.length) {
+    return { ok: false, reason: 'probe_failed', detail: probeErrors[0] };
   }
 
-  return { ok: true, account, accessToken: pageToken, scopes, pageId: row.page_id };
+  return {
+    ok: false,
+    reason: 'no_ig_account',
+    detail:
+      'No connected Facebook Page has a professional Instagram account linked. Link one in Instagram, then try again.',
+  };
 }
 
 /**
