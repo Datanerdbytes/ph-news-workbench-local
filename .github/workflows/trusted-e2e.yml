@@ -29,9 +29,11 @@ permissions: {}
 
 # Hold the database lock until teardown, including while the optional override
 # is in use. Keep pending runs queued so new PRs do not replace them.
+# `queue: max` requires `cancel-in-progress: false`; combining it with `true`
+# fails workflow validation. Stale runs are cancelled by trusted-e2e-supersede.
 concurrency:
   group: trusted-e2e-database
-  cancel-in-progress: true
+  cancel-in-progress: false
   queue: max
 
 env:
