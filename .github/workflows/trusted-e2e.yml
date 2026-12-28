@@ -268,9 +268,15 @@ jobs:
           # address neon-local hardcodes) and binds the app directly to host
           # port 7860. The preload file is mounted from the checkout rather
           # than trusted to the standalone output trace, though the trace
-          # currently includes it.
+          # currently includes it. The driver package and `ws` are mounted
+          # from the runner's `npm ci` install for the same reason: the
+          # standalone trace ships only the driver's ESM entry (index.mjs,
+          # no index.js for require()) and a partial `ws`, which is enough
+          # for the app against Neon but not for the preload's local routing.
           docker run -d --name app --network host \
             -v ${{ github.workspace }}/scripts/neon-local.mjs:/app/scripts/neon-local.mjs:ro \
+            -v ${{ github.workspace }}/node_modules/@neondatabase/serverless:/app/node_modules/@neondatabase/serverless:ro \
+            -v ${{ github.workspace }}/node_modules/ws:/app/node_modules/ws:ro \
             -e DATABASE_URL \
             -e NODE_OPTIONS \
             -e BETTER_AUTH_SECRET \
