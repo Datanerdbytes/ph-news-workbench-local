@@ -115,9 +115,6 @@ reviewers*) to make every production migration a manual step.
 | --- | --- | --- |
 | `CRON_SECRET` | repository | `keep-alive.yml` — the hourly feed ingest |
 | `E2E_OWNER_EMAIL`, `E2E_OWNER_PASSWORD`, `E2E_BETTER_AUTH_SECRET`, `E2E_SIGNUP_INVITE_CODE` | `e2e` | the Playwright job in `trusted-e2e.yml` |
-| `NEON_API_KEY` | `e2e-db-management` only | creates and deletes temporary Neon branches |
-| `E2E_DATABASE_URL` (optional) | `e2e-db-management` | uses a healthy test database instead of creating a branch |
-| `E2E_DB_HANDOFF_KEY` | `e2e-db-management` and `e2e` | encrypts the database URL between jobs |
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -151,7 +148,7 @@ unrelated projects and were not touched.
 | `Static analysis & lint` | an ESLint error, a type error, or a dependency advisory that reached the blocking floor (`npm audit --audit-level=critical`) |
 | `Unit & integration tests` | a failing vitest test |
 | `Docker build & scan` | the image failed to build, or Trivy found a HIGH/CRITICAL vulnerability that has an upstream fix |
-| `E2E against the production container` | the Neon API calls failed or the freshly created branch never became connectable — the job says so in its log |
+| `E2E against the production container` | the trusted run failed — check its Playwright job log and the uploaded Playwright report artifact |
 
 The e2e job needs an approval on the protected `e2e` environment before it
 runs; that approval is a separate step from the merge approval. A job that
@@ -191,18 +188,17 @@ request stays red until the poll runs out.
 `trusted-e2e-supersede.yml` cancels those obsolete runs on every push. It
 runs on `pull_request_target`, so it executes the version of the file on
 `main`, and it sits outside the concurrency group so it can start while the
-run it cancels is still holding the lock. Cancelling is not abandoning: the
-cancelled run's cleanup job still runs on `always()` and deletes the Neon
-branch it provisioned, so the lock is only released after that branch is
-gone.
+run it cancels is still holding the lock. Cancelling is not abandoning: each
+run's database is a throwaway Postgres service container, so a cancelled run
+leaves nothing behind to clean up.
 
 If a run is still stuck — an approval nobody gave, or a run that predates
 this workflow — cancel it by hand:
 
-**Actions → Trusted E2E → the run → Cancel workflow**. Its cleanup job
-deletes the branch it created, and the run for the current head starts as
-soon as the lock is free. The `e2e` job in `ci.yml` then finds it and goes
-green; if that job already timed out, re-run just that job.
+**Actions → Trusted E2E → the run → Cancel workflow**. The run for the
+current head starts as soon as the lock is free. The `e2e` job in `ci.yml`
+then finds it and goes green; if that job already failed because the run it
+watched did not pass, re-run just that job.
 
 <!-- coderabbit-ai-generated:v1 -->
 
@@ -215,35 +211,13 @@ the base workflow `trusted-e2e.yml` runs Playwright against the image for
 the exact PR merge commit. The required E2E job in `ci.yml` waits for that
 result. Keep the existing E2E check required.
 
-#### One-time rollout
-
-1. Create `e2e-db-management` and restrict deployment to the **branch** `main`
-   only. Set `NEON_PROJECT_ID` and `NEON_PARENT_BRANCH_ID` as environment
-   variables for an isolated Neon test project, with a parent the test
-   runner can clone. Use a Neon key for that project. PR code receives the
-   resulting database login, so the project and any optional URL must
-   contain only disposable test data and must not share credentials with
-   production.
-2. Put `NEON_API_KEY` and the optional `E2E_DATABASE_URL` in
-   `e2e-db-management` and remove them from `e2e` and other scopes
-   accessible from PR workflows. Add the **same** fresh `E2E_DB_HANDOFF_KEY`
-   to both environments; generate it with `openssl rand -hex 32`. Keep the
-   Playwright reviewer on `e2e`. Cleanup must be able to run without another
-   approval, so protect `e2e-db-management` by branch rather than requiring
-   a reviewer on it.
-3. Land `trusted-e2e.yml` and its scripts on `main` through a maintainer
-   bootstrap change before switching the required job in `ci.yml` to wait
-   for it. The PR copy cannot start a trusted run. Drain legacy database
-   jobs before the switch, then update the PR to trigger both workflows. For
-   a retry after cleanup, rerun **all jobs** in Trusted E2E so provisioning
-   runs again, then rerun the required CI check if it already completed.
-
-Provisioning reuses a healthy override; otherwise it creates a
-run-specific branch, resets its schema, and passes only an encrypted
-connection string to the Playwright job. The base checkout handles teardown
-even if provisioning or testing fails, provided creation returned a branch
-ID. If a runner is lost before cleanup, the next provisioner sweeps the
-orphan. The workflow queues runs so the sweep cannot delete an active run's
-branch.
+The Playwright job runs against a throwaway `postgres:17-alpine` service
+container (plus the `wsproxy` service that `scripts/neon-local.mjs` routes
+the neon driver through), prepared by `scripts/prepare-e2e-db.mjs` — the
+same pattern as the `test` job in `ci.yml`. Each run gets its own database,
+so there is no provisioning step, no handoff envelope, and nothing to tear
+down. (This replaced per-run Neon branch provisioning, which the app no
+longer uses locally and whose free-plan branch quota the orphaned
+`ci-e2e-run-*` branches exhausted.)
 
 <!-- /coderabbit-ai-generated:v1 -->
