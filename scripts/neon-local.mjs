@@ -171,19 +171,31 @@ if (process.env.DATABASE_URL || process.env.LOCAL_DATABASE_URL) {
     }
   };
 
-  const cjs = require("@neondatabase/serverless");
-  const cjsConfig = cjs.neonConfig;
+  // The CJS build is a second instance with its own statics, so it needs the
+  // same configuration where it exists. It does not always: the standalone
+  // output traces only the ESM entry (index.mjs) of the package, so in the
+  // production container require() throws ERR_MODULE_NOT_FOUND — and a
+  // preload that throws aborts the server before it can report anything.
+  // Best-effort only; the ESM instance below is the one the app loads there.
+  let cjsConfig = null;
+  try {
+    cjsConfig = require("@neondatabase/serverless").neonConfig;
+  } catch {
+    // No CJS build in this install — nothing to configure.
+  }
   if (!previousFetch) {
     // With only remote URLs the preload is normally inert. Keep the timeout
     // wrapper active so a stalled network cannot silently stop future polls.
-    cjsConfig.fetchFunction = fetchFunction;
+    if (cjsConfig) cjsConfig.fetchFunction = fetchFunction;
     neonConfig.fetchFunction = fetchFunction;
   }
-  cjsConfig.wsProxy = neonConfig.wsProxy;
-  cjsConfig.useSecureWebSocket = false;
-  cjsConfig.forceDisablePgSSL = true;
-  cjsConfig.pipelineConnect = "";
-  cjsConfig.fetchFunction = fetchFunction;
+  if (cjsConfig) {
+    cjsConfig.wsProxy = neonConfig.wsProxy;
+    cjsConfig.useSecureWebSocket = false;
+    cjsConfig.forceDisablePgSSL = true;
+    cjsConfig.pipelineConnect = "";
+    cjsConfig.fetchFunction = fetchFunction;
+  }
   neonConfig.fetchFunction = fetchFunction;
 
   // The driver reports a stopped Docker stack as a bare "fetch failed", which
