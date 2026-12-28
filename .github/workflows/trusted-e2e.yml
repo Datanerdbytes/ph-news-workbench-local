@@ -27,10 +27,10 @@ on:
 
 permissions: {}
 
-# Hold the database lock until teardown, including while the optional override
-# is in use. Keep pending runs queued so new PRs do not replace them.
-# `queue: max` requires `cancel-in-progress: false`; combining it with `true`
-# fails workflow validation. Stale runs are cancelled by trusted-e2e-supersede.
+# Each run gets its own throwaway Postgres service container (see the
+# `playwright` job), so there is no shared database lock anymore: runs queue
+# serially because they can't merge into `main` in parallel anyway, and
+# `trusted-e2e-supersede.yml` cancels obsolete runs for the same pull request.
 concurrency:
   group: trusted-e2e-database
   cancel-in-progress: false
@@ -166,43 +166,9 @@ jobs:
           echo "::error::No container image for the expected PR merge commit."
           exit 1
 
-  provision:
-    name: Provision the E2E database
-    needs: image
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: e2e-db-management
-    permissions:
-      contents: read
-    outputs:
-      envelope: ${{ steps.handoff.outputs.envelope }}
-      branch: ${{ steps.identity.outputs.branch }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci --ignore-scripts
-      - run: node scripts/provision-e2e-db.mjs ensure
-        env:
-          E2E_DATABASE_URL: ${{ secrets.E2E_DATABASE_URL }}
-          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-          NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
-          NEON_PARENT_BRANCH_ID: ${{ vars.NEON_PARENT_BRANCH_ID }}
-      - id: identity
-        if: always()
-        run: printf 'branch=%s\n' "$NEON_BRANCH_ID" >> "$GITHUB_OUTPUT"
-      - id: handoff
-        run: node scripts/e2e-db-handoff.mjs encrypt
-        env:
-          E2E_DB_HANDOFF_KEY: ${{ secrets.E2E_DB_HANDOFF_KEY }}
-
   playwright:
     name: Playwright (${{ needs.image.outputs.sha }})
-    needs: [image, provision]
+    needs: [image]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     environment: e2e
@@ -211,6 +177,30 @@ jobs:
       packages: read
     env:
       IMAGE_SHA: ${{ needs.image.outputs.sha }}
+      # Host `postgres`, not `localhost`: neon-local routes queries through
+      # the wsproxy service, which resolves the database by service name on
+      # the services network (the same reason ci.yml's test job uses it).
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/phnews_test
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: phnews_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d phnews_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      wsproxy:
+        image: ghcr.io/neondatabase/wsproxy
+        env:
+          ALLOW_ADDR_REGEX: ".*"
+        ports:
+          - 5434:80
     steps:
       - uses: actions/checkout@v4
         with:
@@ -236,12 +226,6 @@ jobs:
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
-      - name: Read the encrypted database URL
-        run: node scripts/e2e-db-handoff.mjs decrypt
-        env:
-          E2E_DB_HANDOFF_KEY: ${{ secrets.E2E_DB_HANDOFF_KEY }}
-          E2E_DB_ENVELOPE: ${{ needs.provision.outputs.envelope }}
-
       # The base schema, the migrations, the owner account and its workspace,
       # in the order the migrations depend on each other. The Facebook page
       # token migration decrypts with this secret, so it has to be the same
@@ -249,7 +233,8 @@ jobs:
       - name: Prepare the test database
         run: node scripts/prepare-e2e-db.mjs
         env:
-          DATABASE_URL: ${{ env.E2E_DATABASE_URL }}
+          DATABASE_URL: ${{ env.DATABASE_URL }}
+          NODE_OPTIONS: --import ./scripts/neon-local.mjs
           OWNER_EMAIL: ${{ secrets.E2E_OWNER_EMAIL }}
           OWNER_PASSWORD: ${{ secrets.E2E_OWNER_PASSWORD }}
           BETTER_AUTH_SECRET: ${{ secrets.E2E_BETTER_AUTH_SECRET }}
@@ -271,13 +256,23 @@ jobs:
 
       - name: Start the container
         env:
-          DATABASE_URL: ${{ env.E2E_DATABASE_URL }}
+          DATABASE_URL: ${{ env.DATABASE_URL }}
           BETTER_AUTH_SECRET: ${{ secrets.E2E_BETTER_AUTH_SECRET }}
           SIGNUP_INVITE_CODE: ${{ secrets.E2E_SIGNUP_INVITE_CODE }}
+          # The image's driver speaks Neon's HTTP protocol; the preload is
+          # what routes it to the local Postgres via wsproxy.
+          NODE_OPTIONS: --import ./scripts/neon-local.mjs
         run: |
-          docker run -d --name app \
-            -p ${{ env.APP_PORT }}:7860 \
+          # `--network host` puts the container on the host network stack, so
+          # it can reach the wsproxy service published at localhost:5434 (the
+          # address neon-local hardcodes) and binds the app directly to host
+          # port 7860. The preload file is mounted from the checkout rather
+          # than trusted to the standalone output trace, though the trace
+          # currently includes it.
+          docker run -d --name app --network host \
+            -v ${{ github.workspace }}/scripts/neon-local.mjs:/app/scripts/neon-local.mjs:ro \
             -e DATABASE_URL \
+            -e NODE_OPTIONS \
             -e BETTER_AUTH_SECRET \
             -e BETTER_AUTH_URL="http://localhost:${{ env.APP_PORT }}" \
             -e BETTER_AUTH_TRUSTED_ORIGINS="http://localhost:${{ env.APP_PORT }}" \
@@ -303,7 +298,10 @@ jobs:
         run: npx playwright test
         env:
           PLAYWRIGHT_BASE_URL: http://localhost:${{ env.APP_PORT }}
-          DATABASE_URL: ${{ env.E2E_DATABASE_URL }}
+          DATABASE_URL: ${{ env.DATABASE_URL }}
+          # e2e/helpers/db.ts talks to the database through the same neon
+          # driver — without the preload it would HTTP at a vanilla Postgres.
+          NODE_OPTIONS: --import ./scripts/neon-local.mjs
           OWNER_EMAIL: ${{ secrets.E2E_OWNER_EMAIL }}
           OWNER_PASSWORD: ${{ secrets.E2E_OWNER_PASSWORD }}
 
@@ -316,27 +314,3 @@ jobs:
             playwright-report/
             test-results/
           retention-days: 7
-
-  cleanup:
-    name: Delete the E2E database branch
-    needs: [provision, playwright]
-    if: always() && needs.provision.outputs.branch != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: e2e-db-management
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci --ignore-scripts
-      - run: node scripts/provision-e2e-db.mjs teardown
-        env:
-          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-          NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
-          NEON_BRANCH_ID: ${{ needs.provision.outputs.branch }}
