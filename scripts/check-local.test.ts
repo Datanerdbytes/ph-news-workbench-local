@@ -30,7 +30,7 @@ describe("databaseKind", () => {
 
 const passingInput = {
   nodeMajor: 24,
-  databaseUrl: "postgresql://user:pass@ep-cool-123.aws.neon.tech/db",
+  databaseUrl: "postgresql://user:pass@postgres:5432/phnews",
   databaseReachable: true,
   docker: { available: true, pgRunning: true, wsproxyListening: true },
   ffmpeg: true,
@@ -42,12 +42,24 @@ const passingInput = {
 };
 
 describe("evaluatePreflight", () => {
-  it("passes a fully local-ready remote-database setup and skips Docker", () => {
+  it("passes a fully local-ready local-docker setup", () => {
     const checks = evaluatePreflight(passingInput);
     expect(preflightExitCode(checks)).toBe(0);
-    expect(checks.find((c) => c.id === "docker")?.status).toBe("skip");
+    expect(checks.find((c) => c.id === "docker")?.status).toBe("pass");
     expect(checks.find((c) => c.id === "node")?.status).toBe("pass");
     expect(checks.find((c) => c.id === "database")?.status).toBe("pass");
+  });
+
+  it("fails loudly on a remote DATABASE_URL", () => {
+    const checks = evaluatePreflight({
+      ...passingInput,
+      databaseUrl: "postgresql://user:pass@ep-cool-123.aws.neon.tech/db",
+    });
+    const database = checks.find((c) => c.id === "database");
+    expect(database?.status).toBe("fail");
+    expect(database?.hint).toMatch(/ep-cool-123\.aws\.neon\.tech is remote/);
+    expect(database?.hint).toMatch(/local Docker Postgres/);
+    expect(preflightExitCode(checks)).toBe(1);
   });
 
   it("fails on an old Node and a missing auth secret", () => {

@@ -38,15 +38,19 @@ export function parseEnvText(text) {
   return out;
 }
 
+function databaseHostname(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return null;
+  }
+}
+
 /** Classify a DATABASE_URL: local docker Postgres, remote (Neon prod), or unusable. */
 export function databaseKind(url) {
   if (!url) return "missing";
-  let hostname;
-  try {
-    hostname = new URL(url).hostname;
-  } catch {
-    return "invalid";
-  }
+  const hostname = databaseHostname(url);
+  if (!hostname) return "invalid";
   if (hostname === "postgres" || hostname === "localhost" || hostname === "127.0.0.1") {
     return "local-docker";
   }
@@ -80,17 +84,22 @@ export function evaluatePreflight(input) {
     input.hasAuthSecret ? "pass" : "fail",
     input.hasAuthSecret
       ? undefined
-      : "Set BETTER_AUTH_SECRET in .env.local. If DATABASE_URL is the production Neon DB it must be the production secret, or stored platform tokens cannot be decrypted.",
+      : "Set BETTER_AUTH_SECRET in .env.local.",
   );
+  // Local mode is local-only: a remote DATABASE_URL (e.g. production Neon
+  // copied in from .env.example, or exported in the launching shell) is a
+  // hard blocker — it burns the remote quota and reads/writes real data.
   add(
     "database",
     `DATABASE_URL configured (${kind})`,
-    kind === "missing" || kind === "invalid" ? "fail" : "pass",
+    kind === "local-docker" ? "pass" : "fail",
     kind === "missing"
-      ? "Set DATABASE_URL (production Neon URL for Phase 2, or the local Docker Postgres URL)."
+      ? "Set DATABASE_URL to the local Docker Postgres URL: postgresql://postgres:postgres@localhost:5432/phnews"
       : kind === "invalid"
         ? "DATABASE_URL is not a valid URL."
-        : undefined,
+        : kind === "remote"
+          ? `DATABASE_URL host ${databaseHostname(input.databaseUrl)} is remote — local mode must use the local Docker Postgres (postgresql://postgres:postgres@localhost:5432/phnews).`
+          : undefined,
   );
   add(
     "database-reachable",
@@ -104,7 +113,7 @@ export function evaluatePreflight(input) {
       ? undefined
       : input.databaseReachable === false
         ? kind === "local-docker"
-          ? "Start the local stack: docker start phnews-pg phnews-wsproxy (or point DATABASE_URL at Neon)."
+          ? "Start the local stack: docker start phnews-pg phnews-wsproxy."
           : "Check DATABASE_URL and network reachability to Neon."
         : "Could not verify database reachability.",
   );
@@ -119,7 +128,7 @@ export function evaluatePreflight(input) {
       dockerOk ? "pass" : "fail",
       dockerOk
         ? undefined
-        : "Run: docker start phnews-pg phnews-wsproxy (or point DATABASE_URL at Neon).",
+        : "Run: docker start phnews-pg phnews-wsproxy.",
     );
   }
   add(

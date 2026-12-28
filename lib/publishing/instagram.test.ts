@@ -23,7 +23,6 @@ import { sql } from "@/lib/db";
 import { publishInstagramImagePost, resolveInstagramAccount } from "./instagram";
 import {
   createImageMediaContainer,
-  fetchInstagramAccount,
   fetchMediaPermalink,
   getContainerStatus,
   InstagramApiError,
@@ -51,53 +50,111 @@ beforeEach(() => {
 });
 
 describe("resolveInstagramAccount", () => {
+  type ConnectionFixture = {
+    page_id: string;
+    page_name: string;
+    access_token: string;
+    scopes: string | null;
+  };
+  type PageFixture = {
+    page_id: string;
+    page_name: string;
+    access_token: string;
+  };
+
+  function mockDb({
+    connections = [],
+    pages = [],
+  }: {
+    connections?: ConnectionFixture[];
+    pages?: PageFixture[];
+  }) {
+    sqlMock.mockImplementation(
+      async (strings: TemplateStringsArray) => {
+        const text = strings.join(" ");
+        if (text.includes("FROM facebook_pages")) return pages;
+        if (text.includes("FROM facebook_connections")) return connections;
+        throw new Error(`Unexpected query: ${text}`);
+      }
+    );
+  }
+
+  function linked(id: string, username = "neuralverse") {
+    return {
+      instagram_business_account: {
+        id,
+        username,
+        profile_picture_url: "https://cdn/picture.jpg",
+      },
+    };
+  }
+
+  function mockGraphByPage(
+    responses: Record<string, { body: unknown; ok?: boolean; status?: number } | Error>
+  ) {
+    fetchMock.mockImplementation((input) => {
+      const url = input as URL;
+      const pageId = Object.keys(responses).find((id) =>
+        url.pathname.endsWith(`/${id}`)
+      );
+      const response = pageId ? responses[pageId] : undefined;
+      if (!response) {
+        return Promise.reject(new Error(`Unexpected Graph probe: ${url.href}`));
+      }
+      if (response instanceof Error) return Promise.reject(response);
+      return fetchJson(response.body, response.ok ?? true, response.status ?? 200);
+    });
+  }
+
+  const instagramScopes =
+    "pages_manage_posts,instagram_basic,instagram_content_publish";
+
   it("fails not_connected without a Facebook row", async () => {
-    sqlMock.mockResolvedValue([]);
+    mockDb({});
     const result = expectFailure(await resolveInstagramAccount("ws1"));
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("not_connected");
   });
 
   it("fails scope_missing listing the missing scopes", async () => {
-    sqlMock.mockImplementation(
-      async () =>
-        [
-          {
-            page_id: "p1",
-            page_name: "NeuralVerse",
-            access_token: "cipher",
-            scopes: "pages_manage_posts",
-          },
-        ] as never);
+    mockDb({
+      connections: [
+        {
+          page_id: "p1",
+          page_name: "NeuralVerse",
+          access_token: "cipher",
+          scopes: "pages_manage_posts",
+        },
+      ],
+    });
     const result = await resolveInstagramAccount("ws1");
     expect(result).toMatchObject({
       ok: false,
       reason: "scope_missing",
       detail: "instagram_basic + instagram_content_publish",
     });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("resolves through the Page probe and decrypts the token", async () => {
-    sqlMock.mockImplementation(
-      async () =>
-        [
-          {
-            page_id: "p1",
-            page_name: "NeuralVerse",
-            access_token: "cipher",
-            scopes:
-              "pages_manage_posts,instagram_basic,instagram_content_publish",
-          },
-        ] as never);
-    fetchMock.mockImplementation(() =>
-      fetchJson({
-        instagram_business_account: {
-          id: "ig-1",
-          username: "neuralverse",
-          profile_picture_url: "https://cdn/picture.jpg",
+    mockDb({
+      connections: [
+        {
+          page_id: "p1",
+          page_name: "NeuralVerse",
+          access_token: "cipher",
+          scopes: instagramScopes,
         },
-      })
-    );
+      ],
+      pages: [
+        {
+          page_id: "p1",
+          page_name: "NeuralVerse",
+          access_token: "cipher",
+        },
+      ],
+    });
+    mockGraphByPage({ p1: { body: linked("ig-1") } });
 
     const result = await resolveInstagramAccount("ws1");
     expect(result).toEqual({
@@ -117,36 +174,171 @@ describe("resolveInstagramAccount", () => {
     });
   });
 
-  it("flags a Page without a linked professional account", async () => {
-    sqlMock.mockImplementation(
-      async () =>
-        [
-          {
-            page_id: "p1",
-            page_name: "NeuralVerse",
-            access_token: "cipher",
-            scopes: "instagram_basic,instagram_content_publish",
-          },
-        ] as never);
-    fetchMock.mockImplementation(() => fetchJson({ instagram_business_account: null }));
+  it("probes past the primary Page to a secondary Page with a linked account", async () => {
+    mockDb({
+      connections: [
+        {
+          page_id: "p1",
+          page_name: "The Daily Buzz",
+          access_token: "cipher-p1",
+          scopes: instagramScopes,
+        },
+      ],
+      pages: [
+        {
+          page_id: "p1",
+          page_name: "The Daily Buzz",
+          access_token: "cipher-p1",
+        },
+        {
+          page_id: "p2",
+          page_name: "The Tech Buzz",
+          access_token: "cipher-p2",
+        },
+      ],
+    });
+    mockGraphByPage({
+      p1: { body: { instagram_business_account: null } },
+      p2: { body: linked("ig-2", "iamwowie_") },
+    });
+
     const result = await resolveInstagramAccount("ws1");
+
+    expect(result).toMatchObject({
+      ok: true,
+      account: { id: "ig-2", username: "iamwowie_" },
+      accessToken: "dec:cipher-p2",
+      pageId: "p2",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops at the first linked Page in priority order", async () => {
+    mockDb({
+      connections: [
+        {
+          page_id: "p1",
+          page_name: "Primary",
+          access_token: "cipher-p1",
+          scopes: instagramScopes,
+        },
+      ],
+      pages: [
+        { page_id: "p1", page_name: "Primary", access_token: "cipher-p1" },
+        { page_id: "p2", page_name: "Secondary", access_token: "cipher-p2" },
+      ],
+    });
+    mockGraphByPage({
+      p1: { body: linked("ig-1") },
+      p2: { body: linked("ig-2") },
+    });
+
+    const result = await resolveInstagramAccount("ws1");
+
+    expect(result).toMatchObject({ ok: true, pageId: "p1" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to the connection row when no managed Pages are stored", async () => {
+    mockDb({
+      connections: [
+        {
+          page_id: "legacy",
+          page_name: "Legacy Page",
+          access_token: "cipher-legacy",
+          scopes: instagramScopes,
+        },
+      ],
+    });
+    mockGraphByPage({ legacy: { body: linked("ig-legacy") } });
+
+    const result = await resolveInstagramAccount("ws1");
+
+    expect(result).toMatchObject({
+      ok: true,
+      pageId: "legacy",
+      accessToken: "dec:cipher-legacy",
+    });
+  });
+
+  it("flags no_ig_account only when every Page has no linked account", async () => {
+    mockDb({
+      connections: [
+        {
+          page_id: "p1",
+          page_name: "First",
+          access_token: "cipher-p1",
+          scopes: instagramScopes,
+        },
+      ],
+      pages: [
+        { page_id: "p1", page_name: "First", access_token: "cipher-p1" },
+        { page_id: "p2", page_name: "Second", access_token: "cipher-p2" },
+      ],
+    });
+    mockGraphByPage({
+      p1: { body: { instagram_business_account: null } },
+      p2: { body: { instagram_business_account: null } },
+    });
+
+    const result = await resolveInstagramAccount("ws1");
+
     expect(expectFailure(result)).toMatchObject({ ok: false, reason: "no_ig_account" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("maps probe failures to probe_failed", async () => {
-    sqlMock.mockImplementation(
-      async () =>
-        [
-          {
-            page_id: "p1",
-            page_name: "NeuralVerse",
-            access_token: "cipher",
-            scopes: "instagram_basic,instagram_content_publish",
-          },
-        ] as never);
-    fetchMock.mockImplementation(() => fetchJson({ error: { message: "boom" } }, false, 400));
+    mockDb({
+      connections: [
+        {
+          page_id: "p1",
+          page_name: "NeuralVerse",
+          access_token: "cipher",
+          scopes: instagramScopes,
+        },
+      ],
+      pages: [
+        { page_id: "p1", page_name: "NeuralVerse", access_token: "cipher" },
+      ],
+    });
+    mockGraphByPage({
+      p1: { body: { error: { message: "boom" } }, ok: false, status: 400 },
+    });
     const result = await resolveInstagramAccount("ws1");
-    expect(expectFailure(result)).toMatchObject({ ok: false, reason: "probe_failed" });
+    expect(expectFailure(result)).toMatchObject({
+      ok: false,
+      reason: "probe_failed",
+      detail: "boom",
+    });
+  });
+
+  it("reports probe_failed instead of no_ig_account when a Page probe errors", async () => {
+    mockDb({
+      connections: [
+        {
+          page_id: "p1",
+          page_name: "First",
+          access_token: "cipher-p1",
+          scopes: instagramScopes,
+        },
+      ],
+      pages: [
+        { page_id: "p1", page_name: "First", access_token: "cipher-p1" },
+        { page_id: "p2", page_name: "Second", access_token: "cipher-p2" },
+      ],
+    });
+    mockGraphByPage({
+      p1: { body: { error: { message: "probe blew up" } }, ok: false, status: 500 },
+      p2: { body: { instagram_business_account: null } },
+    });
+
+    const result = await resolveInstagramAccount("ws1");
+
+    expect(expectFailure(result)).toMatchObject({
+      ok: false,
+      reason: "probe_failed",
+      detail: "probe blew up",
+    });
   });
 });
 
