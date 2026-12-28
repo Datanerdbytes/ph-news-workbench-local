@@ -153,8 +153,14 @@ jobs:
                     echo "::error::Docker build & scan in CI run $id concluded with $conclusion."
                     exit 1
                   fi
+                  # Look the image up by head sha, not by the merge sha
+                  # resolved above: GitHub regenerates refs/pull/N/merge
+                  # whenever it recomputes mergeability, so the merge sha
+                  # drifts away from the tag CI pushed (named by this run's
+                  # github.sha at event time) and the poll never resolves.
+                  # CI tags the image with the immutable head sha as well.
                   if [[ $conclusion == success ]] &&
-                     docker manifest inspect "$image:$sha" >/dev/null 2>&1; then
+                     docker manifest inspect "$image:$HEAD_SHA" >/dev/null 2>&1; then
                     echo "sha=$sha" >> "$GITHUB_OUTPUT"
                     exit 0
                   fi
